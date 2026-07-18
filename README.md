@@ -75,6 +75,13 @@ Against numpy 2.x this yields 98.8 % coverage of the files an actual
 - Shared-library dependency closures (`DT_NEEDED`) of extension modules are
   not yet followed.
 
+## Installation
+
+Tagged releases publish static binaries (Linux x86_64/aarch64 as fully
+static musl builds — suitable for EL8/EL9 publisher nodes — plus macOS
+arm64) with SHA256 checksums and SLSA build provenance attestations,
+verifiable with `gh attestation verify`.
+
 ## Development
 
 Rust is provided through [pixi](https://pixi.sh):
@@ -85,6 +92,12 @@ pixi run build
 pixi run test
 pixi run lint
 ```
+
+CI runs formatting, clippy, tests (Linux and macOS via the committed
+`pixi.lock`), and `cargo-deny` (RustSec advisories, duplicate-version and
+source checks). GitHub Actions are pinned to commit SHAs; Renovate keeps
+dependencies, lockfiles, and action pins updated with a 7-day cooldown on
+new releases.
 
 Ruff's parser crates are consumed as git dependencies pinned to a release
 tag (they are not published on crates.io); `compact_str`/`get-size2` are
