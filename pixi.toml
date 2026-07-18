@@ -1,0 +1,14 @@
+[workspace]
+name = "cvmfs-bundle-gen"
+channels = ["conda-forge"]
+platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+
+[dependencies]
+rust = ">=1.83"
+compilers = "*"
+
+[tasks]
+build = "cargo build"
+test = "cargo test"
+lint = "cargo clippy -- -D warnings"
+fmt = "cargo fmt"

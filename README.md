@@ -1,0 +1,91 @@
+# cvmfs-bundle-gen
+
+Generate [CVMFS file-bundle](https://github.com/cvmfs/cvmfs) spec files by
+statically analysing repository content, so that opening a trigger file on a
+client prefetches everything it will need in parallel instead of paying one
+network round trip per file.
+
+The first (and currently only) heuristic targets Python: for every top-level
+package in a `site-packages` directory, the transitive closure of
+package-local imports is computed from its `__init__.py` and written as a
+`.cvmfsbundle-__init__.py` spec next to it. Importing the package on a
+cold-cache client then warms every module it will read in one parallel sweep.
+
+Cross-package imports are deliberately **not** inlined: importing another
+package opens *its* `__init__.py`, which is its own bundle trigger, so
+prefetching chains naturally and bundles stay small and non-overlapping.
+
+## Usage
+
+```console
+# Analyse a tree (repository checkout, environment prefix, or a
+# site-packages directory) and write spec files in place:
+cvmfs-bundle-gen scan /cvmfs/example.cern.ch/software/env
+
+# See what would be written first:
+cvmfs-bundle-gen scan --dry-run <path>
+
+# Remove all specs previously written by this tool:
+cvmfs-bundle-gen clean <path>
+```
+
+Dependency paths inside a spec are absolute from the repository root. When
+the scanned path is inside `/cvmfs/<repo>` the root is detected
+automatically; otherwise pass `--repo-root` (it defaults to the scanned path).
+
+Other flags:
+
+- `--separator dash|dot` — the default is the `.cvmfsbundle-` form used by
+  the publisher and presented at CHEP 2026; `dot` writes the
+  `.cvmfsbundle.` form that older client code loads.
+- `--force` — overwrite spec files not written by this tool. Without it,
+  hand-written specs are always preserved (generated specs carry a
+  `generated_by` marker and are always safe to regenerate).
+- `--max-files N` — skip packages whose bundle would exceed N files.
+
+## How it works
+
+1. **Discovery** — find `site-packages` directories under the given path.
+2. **Analysis** — parse every reachable module with
+   [ruff](https://github.com/astral-sh/ruff)'s Python parser and collect
+   `import` / `from … import` statements at any nesting depth, plus
+   `importlib.import_module("…")` and `__import__("…")` calls with literal
+   arguments. Imports are resolved against the package itself (including
+   relative imports and compiled extension modules); standard-library and
+   cross-package imports resolve to nothing by design.
+3. **Emission** — write one JSON spec per package in the format understood by
+   the cvmfs client (`cvmfs/file_bundle.h`), skipping empty bundles.
+
+Imports inside function bodies are included even though they execute lazily:
+for prefetching, over-approximation within a package is the right trade-off.
+Against numpy 2.x this yields 98.8 % coverage of the files an actual
+`import numpy` touches, at ~1.8× over-fetch by file count.
+
+## Known limitations
+
+- Fully dynamic imports (computed module names, plugin registries) are
+  invisible to static analysis — e.g. PIL's image plugins. A future trace
+  mode (importing the package under `sys.addaudithook` in the target
+  interpreter) will cover these.
+- Data files opened at import time (`certifi`'s PEM bundle, version files)
+  are not detected.
+- Namespace packages have no `__init__.py` to act as trigger and are skipped.
+- The standard library is not yet bundled (planned: a bundle attached to the
+  interpreter binary covering the startup set).
+- Shared-library dependency closures (`DT_NEEDED`) of extension modules are
+  not yet followed.
+
+## Development
+
+Rust is provided through [pixi](https://pixi.sh):
+
+```console
+pixi install
+pixi run build
+pixi run test
+pixi run lint
+```
+
+Ruff's parser crates are consumed as git dependencies pinned to a release
+tag (they are not published on crates.io); `compact_str`/`get-size2` are
+pinned in `Cargo.lock` to the versions from ruff's own lockfile.
