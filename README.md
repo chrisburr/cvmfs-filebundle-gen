@@ -1,5 +1,7 @@
 # cvmfs-filebundle-gen
 
+⚠️ This is an LLM generated proof-of-concept and will likely change once it has been tested against some real CVMFS repos ⚠️
+
 Generate [CVMFS file-bundle](https://github.com/cvmfs/cvmfs) spec files by
 statically analysing repository content, so that opening a trigger file on a
 client prefetches everything it will need in parallel instead of paying one
