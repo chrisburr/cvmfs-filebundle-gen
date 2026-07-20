@@ -1,5 +1,5 @@
 [package]
-name = "cvmfs-bundle-gen"
+name = "cvmfs-filebundle-gen"
 version = "0.1.0"
 edition = "2021"
 description = "Generate CVMFS file-bundle spec files from static analysis of repository content"

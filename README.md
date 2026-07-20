@@ -1,4 +1,4 @@
-# cvmfs-bundle-gen
+# cvmfs-filebundle-gen
 
 Generate [CVMFS file-bundle](https://github.com/cvmfs/cvmfs) spec files by
 statically analysing repository content, so that opening a trigger file on a
@@ -41,13 +41,13 @@ under 10 % over-fetch.
 ```console
 # Analyse a tree (repository checkout, environment prefix, or a
 # site-packages directory) and write spec files in place:
-cvmfs-bundle-gen scan /cvmfs/example.cern.ch/software/env
+cvmfs-filebundle-gen scan /cvmfs/example.cern.ch/software/env
 
 # See what would be written first:
-cvmfs-bundle-gen scan --dry-run <path>
+cvmfs-filebundle-gen scan --dry-run <path>
 
 # Remove all specs previously written by this tool:
-cvmfs-bundle-gen clean <path>
+cvmfs-filebundle-gen clean <path>
 ```
 
 Dependency paths inside a spec are absolute from the repository root. When

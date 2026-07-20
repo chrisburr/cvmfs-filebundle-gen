@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::analyze::Bundle;
 
-const GENERATOR: &str = concat!("cvmfs-bundle-gen ", env!("CARGO_PKG_VERSION"));
+const GENERATOR: &str = concat!(env!("CARGO_PKG_NAME"), " ", env!("CARGO_PKG_VERSION"));
 
 /// The .cvmfsbundle file format understood by the cvmfs client
 /// (cvmfs/file_bundle.h). Unknown keys are ignored by the client, so
@@ -112,5 +112,5 @@ pub fn is_ours(path: &Path) -> bool {
         return false;
     };
     spec.generated_by
-        .is_some_and(|g| g.starts_with("cvmfs-bundle-gen"))
+        .is_some_and(|g| g.starts_with(env!("CARGO_PKG_NAME")))
 }

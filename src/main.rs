@@ -8,7 +8,7 @@ use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
-#[command(name = "cvmfs-bundle-gen", version, about)]
+#[command(name = "cvmfs-filebundle-gen", version, about)]
 struct Cli {
     #[command(subcommand)]
     cmd: Command,

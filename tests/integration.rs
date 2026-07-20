@@ -47,7 +47,7 @@ fn scan_writes_expected_specs() {
     let tmp = tempfile::tempdir().unwrap();
     let sp = build_tree(tmp.path());
 
-    let status = Command::new(env!("CARGO_BIN_EXE_cvmfs-bundle-gen"))
+    let status = Command::new(env!("CARGO_BIN_EXE_cvmfs-filebundle-gen"))
         .args(["scan", tmp.path().to_str().unwrap()])
         .status()
         .unwrap();
@@ -91,7 +91,7 @@ fn foreign_specs_are_preserved_and_clean_removes_ours() {
         r#"{"name": "CVMFS_BUNDLE", "version": "1.0.0", "encoding": "UTF-8", "dependencies": ["/x"]}"#,
     );
 
-    let out = Command::new(env!("CARGO_BIN_EXE_cvmfs-bundle-gen"))
+    let out = Command::new(env!("CARGO_BIN_EXE_cvmfs-filebundle-gen"))
         .args(["scan", tmp.path().to_str().unwrap()])
         .output()
         .unwrap();
@@ -101,7 +101,7 @@ fn foreign_specs_are_preserved_and_clean_removes_ours() {
     assert_eq!(spec["dependencies"].as_array().unwrap().len(), 1);
 
     // With --force it is replaced, and clean then removes it.
-    let status = Command::new(env!("CARGO_BIN_EXE_cvmfs-bundle-gen"))
+    let status = Command::new(env!("CARGO_BIN_EXE_cvmfs-filebundle-gen"))
         .args(["scan", "--force", tmp.path().to_str().unwrap()])
         .status()
         .unwrap();
@@ -110,7 +110,7 @@ fn foreign_specs_are_preserved_and_clean_removes_ours() {
         .unwrap()
         .contains("generated_by"));
 
-    let status = Command::new(env!("CARGO_BIN_EXE_cvmfs-bundle-gen"))
+    let status = Command::new(env!("CARGO_BIN_EXE_cvmfs-filebundle-gen"))
         .args(["clean", tmp.path().to_str().unwrap()])
         .status()
         .unwrap();
@@ -123,7 +123,7 @@ fn eager_subpackages_chain_while_lazy_ones_get_triggers() {
     let tmp = tempfile::tempdir().unwrap();
     let sp = build_tree(tmp.path());
 
-    let status = Command::new(env!("CARGO_BIN_EXE_cvmfs-bundle-gen"))
+    let status = Command::new(env!("CARGO_BIN_EXE_cvmfs-filebundle-gen"))
         .args(["scan", "--min-files", "1", tmp.path().to_str().unwrap()])
         .status()
         .unwrap();
@@ -172,7 +172,7 @@ fn pep810_lazy_imports_become_triggers_not_deps() {
         write(&sp.join(format!("app/{m}.py")), "");
     }
 
-    let status = Command::new(env!("CARGO_BIN_EXE_cvmfs-bundle-gen"))
+    let status = Command::new(env!("CARGO_BIN_EXE_cvmfs-filebundle-gen"))
         .args(["scan", tmp.path().to_str().unwrap()])
         .status()
         .unwrap();
@@ -199,7 +199,7 @@ fn small_bundles_are_skipped() {
     let tmp = tempfile::tempdir().unwrap();
     let sp = build_tree(tmp.path());
 
-    let status = Command::new(env!("CARGO_BIN_EXE_cvmfs-bundle-gen"))
+    let status = Command::new(env!("CARGO_BIN_EXE_cvmfs-filebundle-gen"))
         .args(["scan", "--min-files", "5", tmp.path().to_str().unwrap()])
         .status()
         .unwrap();
@@ -212,7 +212,7 @@ fn dot_separator_writes_legacy_client_form() {
     let tmp = tempfile::tempdir().unwrap();
     let sp = build_tree(tmp.path());
 
-    let status = Command::new(env!("CARGO_BIN_EXE_cvmfs-bundle-gen"))
+    let status = Command::new(env!("CARGO_BIN_EXE_cvmfs-filebundle-gen"))
         .args(["scan", "--separator", "dot", tmp.path().to_str().unwrap()])
         .status()
         .unwrap();
