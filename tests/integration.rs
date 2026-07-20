@@ -30,6 +30,14 @@ fn build_tree(root: &Path) -> std::path::PathBuf {
     write(&sp.join("mypkg/sub/__init__.py"), "");
     write(&sp.join("mypkg/sub/util.py"), "");
     write(&sp.join("mypkg/unreferenced.py"), "");
+    // Not imported from mypkg/__init__.py: a lazy subpackage in the style of
+    // scipy.optimize, needing a trigger of its own.
+    write(
+        &sp.join("mypkg/lazy/__init__.py"),
+        "from . import impl_a, impl_b\n",
+    );
+    write(&sp.join("mypkg/lazy/impl_a.py"), "");
+    write(&sp.join("mypkg/lazy/impl_b.py"), "");
     write(&sp.join("otherpkg/__init__.py"), "");
     sp
 }
@@ -108,6 +116,81 @@ fn foreign_specs_are_preserved_and_clean_removes_ours() {
         .unwrap();
     assert!(status.success());
     assert!(!handwritten.exists());
+}
+
+#[test]
+fn eager_subpackages_chain_while_lazy_ones_get_triggers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sp = build_tree(tmp.path());
+
+    let status = Command::new(env!("CARGO_BIN_EXE_cvmfs-bundle-gen"))
+        .args(["scan", "--min-files", "1", tmp.path().to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    // mypkg.sub is eagerly imported by mypkg/__init__.py: its files are in
+    // the parent bundle, so a nested trigger would be pure overhead.
+    assert!(!sp.join("mypkg/sub/.cvmfsbundle-__init__.py").exists());
+    // mypkg.lazy is never imported by the parent: it needs its own trigger.
+    let lazy = sp.join("mypkg/lazy/.cvmfsbundle-__init__.py");
+    let spec: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&lazy).unwrap()).unwrap();
+    let deps: Vec<String> = spec["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d.as_str().unwrap().to_string())
+        .collect();
+    assert!(deps.iter().any(|d| d.ends_with("lazy/impl_a.py")));
+    assert!(deps.iter().any(|d| d.ends_with("lazy/impl_b.py")));
+}
+
+#[test]
+fn pep810_lazy_imports_become_triggers_not_deps() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sp = tmp.path().join("env/lib/python3.15/site-packages");
+    write(
+        &sp.join("app/__init__.py"),
+        "from app import core, e1, e2, e3\nlazy import app.heavy\nlazy from app import tool\n",
+    );
+    for m in ["core", "e1", "e2", "e3"] {
+        write(&sp.join(format!("app/{m}.py")), "");
+    }
+    // A lazily-imported subpackage: covered by its own __init__.py trigger.
+    write(
+        &sp.join("app/heavy/__init__.py"),
+        "from . import h1, h2, h3, h4\n",
+    );
+    for m in ["h1", "h2", "h3", "h4"] {
+        write(&sp.join(format!("app/heavy/{m}.py")), "");
+    }
+    // A lazily-imported plain module: needs a spec of its own since opening
+    // tool.py is the first fetch reification performs.
+    write(&sp.join("app/tool.py"), "from app import t1, t2, t3, t4\n");
+    for m in ["t1", "t2", "t3", "t4"] {
+        write(&sp.join(format!("app/{m}.py")), "");
+    }
+
+    let status = Command::new(env!("CARGO_BIN_EXE_cvmfs-bundle-gen"))
+        .args(["scan", tmp.path().to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    // The eager bundle must not prefetch either lazy target...
+    let app: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(sp.join("app/.cvmfsbundle-__init__.py")).unwrap())
+            .unwrap();
+    let deps = app["dependencies"].to_string();
+    assert!(!deps.contains("heavy"));
+    assert!(!deps.contains("tool.py"));
+    // ...while both lazy targets get triggers of their own.
+    assert!(sp.join("app/heavy/.cvmfsbundle-__init__.py").exists());
+    let tool: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(sp.join("app/.cvmfsbundle-tool.py")).unwrap())
+            .unwrap();
+    assert!(tool["dependencies"].to_string().contains("t1.py"));
 }
 
 #[test]

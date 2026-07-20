@@ -5,15 +5,36 @@ statically analysing repository content, so that opening a trigger file on a
 client prefetches everything it will need in parallel instead of paying one
 network round trip per file.
 
-The first (and currently only) heuristic targets Python: for every top-level
-package in a `site-packages` directory, the transitive closure of
-package-local imports is computed from its `__init__.py` and written as a
-`.cvmfsbundle-__init__.py` spec next to it. Importing the package on a
-cold-cache client then warms every module it will read in one parallel sweep.
+The first (and currently only) heuristic targets Python: for every package
+**and subpackage** in a `site-packages` directory, the transitive closure of
+imports within its own subtree is computed from its `__init__.py` and
+written as a `.cvmfsbundle-__init__.py` spec next to it. Importing the
+package on a cold-cache client then warms every module it will read in one
+parallel sweep.
 
-Cross-package imports are deliberately **not** inlined: importing another
-package opens *its* `__init__.py`, which is its own bundle trigger, so
-prefetching chains naturally and bundles stay small and non-overlapping.
+Only the first `__init__.py` past a lazy boundary gets a trigger:
+
+- **Eagerly imported** subpackages are inlined into their parent's bundle —
+  Python always opens the parent first, so a nested trigger would only add
+  a redundant spec fetch to the open path, and none is written.
+- **Lazily loaded** subpackages (the scipy/`lazy_loader` pattern) get their
+  own trigger: `import scipy` touches only scipy's small eager core, while
+  `import scipy.optimize` opens `scipy/optimize/__init__.py` and fires the
+  optimize bundle on demand.
+- **PEP 810 `lazy import` statements** (Python 3.15+) are explicit lazy
+  boundaries: their targets are excluded from the eager bundle, and a
+  lazily-imported *plain module* gets a trigger spec of its own
+  (`.cvmfsbundle-tool.py` next to `tool.py`) — reification opens that file
+  first, so its bundle fires exactly at first use. Note that lazy imports
+  defer execution while bundles remove fetch latency: the two compose, they
+  do not compete.
+- Imports that cross into *another* package's subtree are listed but not
+  inlined — opening that package's `__init__.py` fires its own trigger, so
+  prefetching chains and bundles stay small and non-overlapping.
+
+Against scipy 1.16 this yields 26 specs; on `import scipy.optimize` the 11
+fired triggers cover ~97 % of the 319 files the import actually loads, at
+under 10 % over-fetch.
 
 ## Usage
 
@@ -79,7 +100,9 @@ Against numpy 2.x this yields 98.8 % coverage of the files an actual
 - The standard library is not yet bundled (planned: a bundle attached to the
   interpreter binary covering the startup set).
 - Shared-library dependency closures (`DT_NEEDED`) of extension modules are
-  not yet followed.
+  not yet followed — the main source of remaining misses (e.g. scipy's
+  `cython_blas`/`cython_lapack` `.so`s, loaded by other extension modules
+  rather than by Python source).
 
 ## Installation
 

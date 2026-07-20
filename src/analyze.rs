@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -13,12 +13,15 @@ pub struct Bundle {
     pub deps: BTreeSet<PathBuf>,
 }
 
-/// Analyse every top-level package (a directory with an __init__.py) in a
-/// site-packages directory. Cross-package imports are intentionally not
+/// Analyse every package and subpackage (a directory with an __init__.py) in
+/// a site-packages directory. Cross-package imports are intentionally not
 /// followed: importing another package opens its __init__.py, which is its
-/// own bundle trigger, so prefetching chains naturally.
+/// own bundle trigger, so prefetching chains naturally. Subpackage triggers
+/// are what make lazily-loaded libraries work: `import scipy.optimize` opens
+/// scipy/optimize/__init__.py, firing the optimize bundle, even though
+/// scipy's own __init__.py never eagerly imports it.
 pub fn analyze_site_packages(site_packages: &Path) -> Vec<Bundle> {
-    let mut packages: Vec<(String, PathBuf)> = Vec::new();
+    let mut triggers: Vec<(String, PathBuf)> = Vec::new();
     let Ok(entries) = fs::read_dir(site_packages) else {
         return Vec::new();
     };
@@ -38,24 +41,135 @@ pub fn analyze_site_packages(site_packages: &Path) -> Vec<Bundle> {
             continue;
         }
         // Namespace packages (no __init__.py) have no trigger file; skip.
-        if path.join("__init__.py").is_file() {
-            packages.push((name.to_string(), path));
+        if !path.join("__init__.py").is_file() {
+            continue;
+        }
+        // Every nested package directory is a trigger of its own, resolved
+        // against the same top-level package.
+        for sub in walkdir::WalkDir::new(&path)
+            .into_iter()
+            .filter_entry(|e| e.file_name() != "__pycache__")
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_type().is_dir())
+        {
+            if sub.path().join("__init__.py").is_file() {
+                triggers.push((name.to_string(), sub.path().to_path_buf()));
+            }
         }
     }
-    packages.sort();
+    triggers.sort();
 
-    let mut bundles: Vec<Bundle> = packages
-        .par_iter()
-        .map(|(name, dir)| package_closure(site_packages, name, dir))
+    // First wave: every package __init__.py. Closures may discover
+    // lazily-imported plain modules (PEP 810), which become triggers of
+    // their own in later waves, and may themselves reveal more.
+    let mut seen: BTreeSet<PathBuf> = triggers
+        .iter()
+        .map(|(_, dir)| dir.join("__init__.py"))
         .collect();
-    bundles.sort_by(|a, b| a.trigger.cmp(&b.trigger));
-    bundles
+    let mut wave: Vec<(String, PathBuf, PathBuf)> = triggers
+        .into_iter()
+        .map(|(name, dir)| {
+            let seed = dir.join("__init__.py");
+            (name, dir, seed)
+        })
+        .collect();
+    let mut bundles: Vec<Bundle> = Vec::new();
+    while !wave.is_empty() {
+        let results: Vec<(Bundle, BTreeSet<PathBuf>)> = wave
+            .par_iter()
+            .map(|(name, boundary, seed)| file_closure(site_packages, name, boundary, seed.clone()))
+            .collect();
+        wave = Vec::new();
+        for (bundle, lazy_modules) in results {
+            for module in lazy_modules {
+                if !seen.insert(module.clone()) {
+                    continue;
+                }
+                let Ok(rel) = module.strip_prefix(site_packages) else {
+                    continue;
+                };
+                let Some(name) = rel
+                    .components()
+                    .next()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                else {
+                    continue;
+                };
+                let Some(boundary) = module.parent().map(Path::to_path_buf) else {
+                    continue;
+                };
+                wave.push((name, boundary, module));
+            }
+            bundles.push(bundle);
+        }
+    }
+
+    // Python imports parent packages before their children, so by the time a
+    // nested __init__.py is opened, every ancestor trigger has already
+    // fired. A subpackage that appears in an ancestor's bundle is eagerly
+    // imported and fully covered by it — writing a spec for it would only
+    // add a redundant trigger on the critical path. Only the first
+    // __init__.py past a lazy boundary needs a spec of its own.
+    let dropped: BTreeSet<PathBuf> = {
+        let by_trigger: BTreeMap<&Path, &BTreeSet<PathBuf>> = bundles
+            .iter()
+            .map(|b| (b.trigger.as_path(), &b.deps))
+            .collect();
+        let covered_by_ancestor = |trigger: &Path| {
+            // For an __init__.py the containing directory is its own trigger;
+            // for a plain module the containing package is the first ancestor.
+            let mut dir = if trigger.file_name().is_some_and(|n| n == "__init__.py") {
+                trigger.parent().and_then(|d| d.parent())
+            } else {
+                trigger.parent()
+            };
+            while let Some(ancestor) = dir {
+                if !ancestor.starts_with(site_packages) || ancestor == site_packages {
+                    break;
+                }
+                if let Some(deps) = by_trigger.get(ancestor.join("__init__.py").as_path()) {
+                    if deps.contains(trigger) {
+                        return true;
+                    }
+                }
+                dir = ancestor.parent();
+            }
+            false
+        };
+        bundles
+            .iter()
+            .filter(|b| covered_by_ancestor(&b.trigger))
+            .map(|b| b.trigger.clone())
+            .collect()
+    };
+
+    let mut kept: Vec<Bundle> = bundles
+        .into_iter()
+        .filter(|b| !dropped.contains(&b.trigger))
+        .collect();
+    kept.sort_by(|a, b| a.trigger.cmp(&b.trigger));
+    kept
 }
 
-/// Breadth-first closure over package-local imports starting from __init__.py.
-fn package_closure(site_packages: &Path, pkg_name: &str, pkg_dir: &Path) -> Bundle {
-    let trigger = pkg_dir.join("__init__.py");
+/// Breadth-first closure over package-local imports starting from a trigger
+/// file (a package's __init__.py or a lazily-imported module). The closure
+/// inlines only the trigger's own subtree (descending through nested
+/// __init__.py files, i.e. eagerly imported children); files outside the
+/// subtree are listed as dependencies without being parsed — opening those
+/// files fires their own triggers, so prefetching chains instead of every
+/// bundle inlining the eager closure of half the library.
+///
+/// PEP 810 `lazy` imports load nothing until first use, so their targets are
+/// excluded from the bundle; lazily-imported plain modules are returned
+/// separately as candidate triggers of their own.
+fn file_closure(
+    site_packages: &Path,
+    pkg_name: &str,
+    boundary: &Path,
+    trigger: PathBuf,
+) -> (Bundle, BTreeSet<PathBuf>) {
     let mut deps: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut lazy_modules: BTreeSet<PathBuf> = BTreeSet::new();
     let mut parsed: BTreeSet<PathBuf> = BTreeSet::new();
     let mut queue: Vec<PathBuf> = vec![trigger.clone()];
 
@@ -74,8 +188,21 @@ fn package_closure(site_packages: &Path, pkg_name: &str, pkg_dir: &Path) -> Bund
             }
         };
         for import in &imports {
-            for target in resolve_import(site_packages, pkg_name, &file, import) {
-                if deps.insert(target.clone()) && target.extension().is_some_and(|e| e == "py") {
+            for target in resolve_import(site_packages, pkg_name, &file, &import.kind) {
+                if import.lazy {
+                    // Reification runs the normal import machinery: package
+                    // __init__.py files along the path are triggers already,
+                    // but a plain module needs a trigger of its own.
+                    if target.extension().is_some_and(|e| e == "py")
+                        && target.file_name().is_some_and(|n| n != "__init__.py")
+                    {
+                        lazy_modules.insert(target);
+                    }
+                    continue;
+                }
+                let descend =
+                    target.extension().is_some_and(|e| e == "py") && target.starts_with(boundary);
+                if deps.insert(target.clone()) && descend {
                     queue.push(target);
                 }
             }
@@ -83,11 +210,18 @@ fn package_closure(site_packages: &Path, pkg_name: &str, pkg_dir: &Path) -> Bund
     }
 
     deps.remove(&trigger);
-    Bundle { trigger, deps }
+    (Bundle { trigger, deps }, lazy_modules)
 }
 
 /// A single import statement, normalised.
-enum Import {
+struct Import {
+    /// PEP 810 `lazy import` / `lazy from ... import`: nothing loads until
+    /// first use, so the target is a trigger of its own, not a dependency.
+    lazy: bool,
+    kind: ImportKind,
+}
+
+enum ImportKind {
     /// `import a.b.c`, `from a.b import c`, `importlib.import_module("a.b")`
     Absolute {
         module: Vec<String>,
@@ -115,9 +249,12 @@ impl Visitor<'_> for ImportCollector {
         match stmt {
             Stmt::Import(node) => {
                 for alias in &node.names {
-                    self.imports.push(Import::Absolute {
-                        module: dotted(alias.name.as_str()),
-                        names: Vec::new(),
+                    self.imports.push(Import {
+                        lazy: node.is_lazy,
+                        kind: ImportKind::Absolute {
+                            module: dotted(alias.name.as_str()),
+                            names: Vec::new(),
+                        },
                     });
                 }
             }
@@ -133,15 +270,19 @@ impl Visitor<'_> for ImportCollector {
                     .map(|alias| alias.name.to_string())
                     .filter(|n| n != "*")
                     .collect();
-                if node.level == 0 {
-                    self.imports.push(Import::Absolute { module, names });
+                let kind = if node.level == 0 {
+                    ImportKind::Absolute { module, names }
                 } else {
-                    self.imports.push(Import::Relative {
+                    ImportKind::Relative {
                         level: node.level,
                         module,
                         names,
-                    });
-                }
+                    }
+                };
+                self.imports.push(Import {
+                    lazy: node.is_lazy,
+                    kind,
+                });
             }
             _ => {}
         }
@@ -161,9 +302,12 @@ impl Visitor<'_> for ImportCollector {
                 if let Some(Expr::StringLiteral(lit)) = call.arguments.args.first() {
                     let value = lit.value.to_str();
                     if !value.is_empty() && !value.starts_with('.') {
-                        self.imports.push(Import::Absolute {
-                            module: dotted(value),
-                            names: Vec::new(),
+                        self.imports.push(Import {
+                            lazy: false,
+                            kind: ImportKind::Absolute {
+                                module: dotted(value),
+                                names: Vec::new(),
+                            },
                         });
                     }
                 }
@@ -191,10 +335,10 @@ fn resolve_import(
     site_packages: &Path,
     pkg_name: &str,
     current_file: &Path,
-    import: &Import,
+    import: &ImportKind,
 ) -> Vec<PathBuf> {
     let (module, names) = match import {
-        Import::Absolute { module, names } => {
+        ImportKind::Absolute { module, names } => {
             if module.first().map(String::as_str) != Some(pkg_name) && !module.is_empty() {
                 return Vec::new();
             }
@@ -204,7 +348,7 @@ fn resolve_import(
             }
             (module.clone(), names)
         }
-        Import::Relative {
+        ImportKind::Relative {
             level,
             module,
             names,
@@ -306,13 +450,16 @@ mod tests {
 import a.b
 from c import d, e
 from .f import g
+lazy import m
+lazy from n import o
 
-def lazy():
+def inner():
     import h
     importlib.import_module("i.j")
     __import__("k")
 "#;
         let imports = collect_imports(source).unwrap();
-        assert_eq!(imports.len(), 6);
+        assert_eq!(imports.len(), 8);
+        assert_eq!(imports.iter().filter(|i| i.lazy).count(), 2);
     }
 }
