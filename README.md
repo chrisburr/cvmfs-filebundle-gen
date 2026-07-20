@@ -42,6 +42,11 @@ Other flags:
   hand-written specs are always preserved (generated specs carry a
   `generated_by` marker and are always safe to regenerate).
 - `--max-files N` — skip packages whose bundle would exceed N files.
+- `--min-files N` (default 4) — skip packages whose bundle would contain
+  fewer than N files. The client fetches the spec file serially before the
+  trigger open completes, so a bundle only pays for itself from roughly
+  three or four files upward; tiny bundles add latency and repository
+  objects for nothing.
 
 ## How it works
 
@@ -54,7 +59,8 @@ Other flags:
    relative imports and compiled extension modules); standard-library and
    cross-package imports resolve to nothing by design.
 3. **Emission** — write one JSON spec per package in the format understood by
-   the cvmfs client (`cvmfs/file_bundle.h`), skipping empty bundles.
+   the cvmfs client (`cvmfs/file_bundle.h`), skipping bundles below the
+   `--min-files` threshold.
 
 Imports inside function bodies are included even though they execute lazily:
 for prefetching, over-approximation within a package is the right trade-off.

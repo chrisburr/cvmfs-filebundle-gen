@@ -38,6 +38,11 @@ enum Command {
         /// Skip packages whose bundle would exceed this many files
         #[arg(long)]
         max_files: Option<usize>,
+        /// Skip packages whose bundle would contain fewer than this many
+        /// files. Loading the spec costs one serial round trip, so tiny
+        /// bundles cost more than they save
+        #[arg(long, default_value_t = 4)]
+        min_files: usize,
     },
     /// Remove spec files previously written by this tool
     Clean {
@@ -74,11 +79,15 @@ fn main() -> Result<()> {
             force,
             separator,
             max_files,
-        } => scan(&path, repo_root, dry_run, force, separator, max_files),
+            min_files,
+        } => scan(
+            &path, repo_root, dry_run, force, separator, max_files, min_files,
+        ),
         Command::Clean { path, dry_run } => clean(&path, dry_run),
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan(
     path: &Path,
     repo_root: Option<PathBuf>,
@@ -86,6 +95,7 @@ fn scan(
     force: bool,
     separator: Separator,
     max_files: Option<usize>,
+    min_files: usize,
 ) -> Result<()> {
     let path = path
         .canonicalize()
@@ -129,6 +139,10 @@ fn scan(
         let bundles = analyze::analyze_site_packages(sp);
         let mut written_here = 0;
         for bundle in &bundles {
+            if bundle.deps.len() < min_files {
+                totals.skipped_too_small += 1;
+                continue;
+            }
             if let Some(limit) = max_files {
                 if bundle.deps.len() > limit {
                     eprintln!(
@@ -168,9 +182,10 @@ fn scan(
     }
 
     eprintln!(
-        "done: {} specs {}, {} empty bundles skipped, {} foreign specs kept, {} over size limit",
+        "done: {} specs {}, {} below --min-files, {} empty, {} foreign specs kept, {} over size limit",
         totals.written,
         if dry_run { "to write" } else { "written" },
+        totals.skipped_too_small,
         totals.skipped_empty,
         totals.skipped_foreign,
         totals.skipped_too_big

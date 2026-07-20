@@ -41,6 +41,7 @@ pub struct Totals {
     pub skipped_empty: usize,
     pub skipped_foreign: usize,
     pub skipped_too_big: usize,
+    pub skipped_too_small: usize,
 }
 
 impl SpecWriter {

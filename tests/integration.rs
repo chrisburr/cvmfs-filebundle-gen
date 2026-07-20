@@ -111,6 +111,20 @@ fn foreign_specs_are_preserved_and_clean_removes_ours() {
 }
 
 #[test]
+fn small_bundles_are_skipped() {
+    // mypkg resolves to exactly 4 files, the default --min-files threshold.
+    let tmp = tempfile::tempdir().unwrap();
+    let sp = build_tree(tmp.path());
+
+    let status = Command::new(env!("CARGO_BIN_EXE_cvmfs-bundle-gen"))
+        .args(["scan", "--min-files", "5", tmp.path().to_str().unwrap()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    assert!(!sp.join("mypkg/.cvmfsbundle-__init__.py").exists());
+}
+
+#[test]
 fn dot_separator_writes_legacy_client_form() {
     let tmp = tempfile::tempdir().unwrap();
     let sp = build_tree(tmp.path());
