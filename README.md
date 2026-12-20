@@ -54,9 +54,19 @@ first, so whatever an ancestor's bundle already prefetches is removed from
 its descendants' bundles: eagerly imported submodules end up empty and get no
 spec, while lazily loaded ones (`scipy.optimize`, the
 `from pkg.sub import x` pattern) keep their own. Bundles below `--min-files`
-(default 4) are skipped and those above `--max-files` (default 400) are
-truncated, least urgent last: the client's prefetch queue silently drops
-entries beyond roughly 600 in flight.
+(default 4) are skipped and those above `--max-files` (default 400, spec
+entries included) are truncated, least urgent last: the client's prefetch
+queue, shared by every trigger, silently drops entries beyond roughly 600 in
+flight.
+
+What the interpreter does before running any code is left out of bundles.
+Frozen modules (`os`, `site`, `codecs` and others since Python 3.11) are
+compiled into the interpreter and never read, so they get no spec and are
+never listed. Modules every startup loads (`encodings`, `.pth` hooks) are
+listed only in each other's bundles: by the time any other trigger fires
+they are already fetched. Both lists come from running the installation's
+own interpreter (`bin/python3.X -I`); without one, a warning says so and
+they stay in.
 
 When a bundle contains another trigger, that trigger's spec is listed right
 after it. The client loads specs one at a time on a single dispatcher

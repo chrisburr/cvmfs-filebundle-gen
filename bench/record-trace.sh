@@ -9,9 +9,10 @@ here=$(cd "$(dirname "$0")" && pwd)
 source "$here/config.env"
 env=/cvmfs/$REPO/$BENCH_DIR/${1:-B}/linux-64
 out=$(mktemp)
-trap 'rm -f "$out"' EXIT
+home=$(mktemp -d)
+trap 'rm -rf -- "$out" "$home"' EXIT
 strace -f -qq -e trace=open,openat,execve -o "$out" \
-  env -i HOME="$HOME" PATH=/usr/bin:/bin OVERRIDE_LBENVROOT="$env" \
+  env -i HOME="$home" PATH=/usr/bin:/bin OVERRIDE_LBENVROOT="$env" \
   bash --noprofile --norc -c '. /cvmfs/lhcb.cern.ch/lib/LbEnv-stable.sh; command -v lb-run >/dev/null'
 grep -vE '= -1 E' "$out" | grep -oE '"/cvmfs/[^"]+"' | tr -d '"' |
   grep "^/cvmfs/$REPO/" | awk '!seen[$0]++'

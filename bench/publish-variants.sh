@@ -43,8 +43,13 @@ variant() {
   local v=$1 trace=${2:-}
   local dst=$BENCH/$v/linux-64
   echo "=== variant $v"
+  [ -f "$SRC/bin/activate" ] || { echo "$SRC/bin/activate not found" >&2; exit 1; }
   cvmfs_server transaction "$REPO"
-  trap 'cvmfs_server abort -f "$REPO"' ERR
+  # Abort on failure or interrupt while copying and generating (once: ERR
+  # also fires in subshells). A failed publish is left open to inspect;
+  # `cvmfs_server abort -f REPO` discards it.
+  trap '[ "$BASH_SUBSHELL" -eq 0 ] && cvmfs_server abort -f "$REPO"' ERR
+  trap 'cvmfs_server abort -f "$REPO"; exit 130' INT TERM
   copy "$v"
   case $v in
     A) ;;
@@ -56,7 +61,7 @@ variant() {
   case $v in
     D|E) trace_spec "$v" "$trace" 2>&1 | tee "$LOGS/$v-trace.log" ;;
   esac
-  trap - ERR
+  trap - ERR INT TERM
   cvmfs_server publish -m "lbenv-bench variant $v from $SRC" "$REPO"
 }
 

@@ -122,24 +122,42 @@ impl SpecWriter {
 
 /// `deps` with the spec file of every dependency that is itself a trigger
 /// (one of `planned`, or with a spec already on disk) inserted right after
-/// it. The client loads a trigger's spec through the cache when the trigger
+/// it, cut to at most `limit` entries; the flag says whether anything was
+/// cut. The client loads a trigger's spec through the cache when the trigger
 /// fires; prefetched alongside the trigger, that load is a cache hit instead
 /// of a round trip on its single dispatcher thread.
-pub fn with_specs(deps: &[PathBuf], planned: &HashSet<PathBuf>) -> Vec<PathBuf> {
-    let mut out = Vec::with_capacity(deps.len());
+pub fn with_specs(
+    deps: &[PathBuf],
+    planned: &HashSet<PathBuf>,
+    limit: usize,
+) -> (Vec<PathBuf>, bool) {
+    let mut out = Vec::with_capacity(deps.len().min(limit));
     for dep in deps {
+        if out.len() >= limit {
+            return (out, true);
+        }
         out.push(dep.clone());
         let suffixed = spec_path_for(dep);
-        if planned.contains(dep) || suffixed.is_file() {
-            out.push(suffixed);
+        let spec = if planned.contains(dep) || suffixed.is_file() {
+            Some(suffixed)
         } else {
-            let plain = plain_spec_path_for(dep);
-            if plain.is_file() {
-                out.push(plain);
+            Some(plain_spec_path_for(dep)).filter(|p| p.is_file())
+        };
+        if let Some(spec) = spec {
+            if out.len() >= limit {
+                return (out, true);
             }
+            out.push(spec);
         }
     }
-    out
+    (out, false)
+}
+
+/// Whether `path` is named like a bundle spec (either form).
+pub fn is_spec_name(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with(".cvmfsbundle-") || n.ends_with(".cvmfsbundle"))
 }
 
 /// The origin of a spec written by this tool, or None for anything else.

@@ -63,6 +63,7 @@ def main():
         return f"{d}/.cvmfsbundle-{name}.cvmfsbundle"
 
     adding = 0
+    enqueued = 0
     queued = set()
     fired = []
     covered = 0
@@ -75,6 +76,7 @@ def main():
             spec_hits += spec_of(rel) in queued
             later = set(opened[opened.index(rel) + 1:])
             adding += any(d not in queued and d in later for d in bundles[rel])
+            enqueued += len(bundles[rel])
             queued.update(bundles[rel])
     specs_queued = {q for q in queued if os.path.basename(q).startswith(".cvmfsbundle-")}
     queued -= specs_queued
@@ -84,6 +86,9 @@ def main():
         "covered": covered,
         "coverage": round(covered / len(opened), 3) if opened else 0,
         "prefetched": len(queued),
+        # What the client's queue sees, duplicates included: it holds ~600
+        # entries in flight and drops the rest.
+        "entries_enqueued": enqueued,
         "prefetched_unused": len(queued - seen),
         "specs_prefetched": len(specs_queued),
         "spec_loads_cached": spec_hits,

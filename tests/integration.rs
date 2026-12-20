@@ -371,3 +371,96 @@ fn stdlib_triggers_packages_skips_plain_stdlib_modules() {
     assert!(spec_for(&cache("stdpkg/__init__.py")).is_file());
     assert!(spec_for(&cache("site-packages/sitemod.py")).is_file());
 }
+
+/// A stand-in for the installation's interpreter that answers the startup
+/// probe with a fixed list.
+#[cfg(unix)]
+fn fake_python(prefix: &Path, lines: &[String]) {
+    use std::os::unix::fs::PermissionsExt;
+    let python = prefix.join("bin/python3.12");
+    let body: String = lines
+        .iter()
+        .map(|l| format!("printf '%s\\n' '{l}'\n"))
+        .collect();
+    write(&python, &format!("#!/bin/sh\n{body}"));
+    fs::set_permissions(&python, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn frozen_and_startup_modules_are_left_out() {
+    let tmp = tempfile::tempdir().unwrap();
+    let prefix = tmp.path().join("env");
+    let lib = prefix.join("lib/python3.12");
+    write(&lib.join("os.py"), "import posixpath\n");
+    write(&lib.join("posixpath.py"), "");
+    write(&lib.join("enc.py"), "import aliases\n");
+    write(&lib.join("aliases.py"), "");
+    for m in ["a", "b", "c", "d"] {
+        write(&lib.join(format!("{m}.py")), "");
+    }
+    write(
+        &lib.join("site-packages/user.py"),
+        "import os, enc, aliases, a, b, c, d\n",
+    );
+    let lib = lib.canonicalize().unwrap();
+    fake_python(
+        &prefix,
+        &[
+            format!("frozen\t{}", lib.join("os.py").display()),
+            format!("frozen\t{}", lib.join("posixpath.py").display()),
+            format!("loaded\t{}", lib.join("os.py").display()),
+            format!("loaded\t{}", lib.join("enc.py").display()),
+            format!("loaded\t{}", lib.join("aliases.py").display()),
+        ],
+    );
+    scan(tmp.path(), &["--min-files", "1"]);
+
+    assert!(
+        !spec_for(&pyc(&lib.join("os.py"))).exists(),
+        "frozen: never opened"
+    );
+    let user = deps(&spec_for(&pyc(&lib.join("site-packages/user.py"))));
+    assert!(user
+        .iter()
+        .all(|d| !d.contains("/os.") && !d.contains("/posixpath.")));
+    assert!(user
+        .iter()
+        .all(|d| !d.contains("/enc.") && !d.contains("/aliases.")));
+    assert!(user.iter().any(|d| d.ends_with("/a.cpython-312.pyc")));
+    // A startup module's own bundle still lists what it loads.
+    let enc = deps(&spec_for(&pyc(&lib.join("enc.py"))));
+    assert!(enc.iter().any(|d| d.ends_with("/aliases.cpython-312.pyc")));
+}
+
+#[test]
+fn max_files_counts_spec_entries() {
+    let tmp = tempfile::tempdir().unwrap();
+    build_tree(tmp.path());
+    scan(tmp.path(), &["--min-files", "1", "--max-files", "3"]);
+    for spec in walkdir_specs(tmp.path()) {
+        assert!(deps(&spec).len() <= 3, "{}", spec.display());
+    }
+}
+
+fn walkdir_specs(root: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for e in fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else if p
+                .file_name()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .starts_with(".cvmfsbundle-")
+            {
+                out.push(p);
+            }
+        }
+    }
+    out
+}

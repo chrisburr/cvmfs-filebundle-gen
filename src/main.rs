@@ -70,8 +70,9 @@ struct ScanArgs {
     /// object and catalog entry, and tiny bundles save almost nothing
     #[arg(long, default_value_t = 4)]
     min_files: usize,
-    /// Truncate bundles to this many files (least urgent dropped). The
-    /// client's prefetch queue silently drops entries beyond ~600 in flight
+    /// Truncate bundles to this many entries, specs included (least urgent
+    /// dropped). The client's prefetch queue is shared by every trigger and
+    /// silently drops entries beyond ~600 in flight
     #[arg(long, default_value_t = 400)]
     max_files: usize,
     /// Only inline imports within the trigger's own package, as before
@@ -246,14 +247,30 @@ fn scan(args: &ScanArgs) -> Result<()> {
     for layout in layouts(&path)? {
         eprintln!("analysing {}", layout.site_packages.display());
         let states = compile_layout(&layout, &args.compile, !args.no_compile)?;
-        let (bundles, summary) = analyze::bundles(&layout, &repo_root, &states, &opts);
-        let triggers: HashSet<PathBuf> = bundles.iter().map(|b| b.trigger.clone()).collect();
+        let startup = match &layout.python {
+            Some(python) if python.is_file() => {
+                analyze::Startup::probe(python).unwrap_or_else(|e| {
+                    eprintln!("  warning: {e:#}; startup modules stay in every bundle");
+                    Default::default()
+                })
+            }
+            _ => {
+                eprintln!("  warning: no interpreter found; startup modules stay in every bundle");
+                Default::default()
+            }
+        };
+        eprintln!(
+            "  {} frozen and {} startup modules left out of bundles",
+            startup.frozen.len(),
+            startup.loaded.len()
+        );
+        let (bundles, summary) = analyze::bundles(&layout, &repo_root, &states, &startup, &opts);
 
         let mut written: HashSet<PathBuf> = HashSet::new();
         let mut foreign = 0;
         for bundle in &bundles {
-            let deps = spec::with_specs(&bundle.deps, &triggers);
-            match writer.write(&bundle.trigger, &deps)? {
+            let deps = &bundle.deps;
+            match writer.write(&bundle.trigger, deps)? {
                 spec::Outcome::Written(p) => {
                     written.insert(p);
                 }
@@ -349,7 +366,7 @@ fn trace(args: &TraceArgs) -> Result<()> {
     }
     // Files that are triggers of specs already in the repository bring
     // their spec along, so loading it on the client is a cache hit.
-    let deps = spec::with_specs(&deps, &HashSet::new());
+    let (deps, _) = spec::with_specs(&deps, &HashSet::new(), usize::MAX);
     let writer = spec::SpecWriter {
         repo_root,
         dry_run: args.dry_run,

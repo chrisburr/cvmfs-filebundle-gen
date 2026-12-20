@@ -1,42 +1,112 @@
 #!/bin/bash
-# Add round-trip latency to this host's CVMFS traffic only (root):
-# packets to the proxy and stratum 1 ports are delayed, nothing else.
+# Add round-trip latency to this host's CVMFS traffic (root): packets to the
+# addresses and ports of the repository's proxies and stratum 1s are
+# delayed, nothing else. Other repositories going through the same proxy
+# are slowed too while it is on.
 #
 #   latency.sh on 50    # +50 ms on every round trip to proxies/stratum 1
-#   latency.sh off
+#   latency.sh off      # works without DNS or config.env
 #   latency.sh show
+#   latency.sh packets  # packets delayed so far (0 when off)
+#
+# `on` arms a systemd timer that turns it off after BENCH_LATENCY_MAX (12h)
+# in case nothing else does.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-# shellcheck source=/dev/null
-source "$here/config.env"
 [ "$(id -u)" = 0 ] || { echo "run as root" >&2; exit 1; }
+STATE_FILE=/run/cvmfs-bench-latency
+UNIT=cvmfs-bench-latency-off
 
-config=$(cvmfs_config showconfig "$REPO")
-# Ports of every proxy and server URL (default 80).
-ports=$(printf '%s\n' "$config" | grep -E '^CVMFS_(HTTP_PROXY|SERVER_URL)=' |
-  grep -oE "https?://[^;|/\"' ]+" | sed -E 's|https?://||' |
-  awk -F: '{print ($2 == "" ? 80 : $2)}' | sort -u)
-first_host=$(printf '%s\n' "$config" | grep -E '^CVMFS_(HTTP_PROXY|SERVER_URL)=' |
-  grep -oE "https?://[^;|/:\"' ]+" | head -1 | sed -E 's|https?://||')
-dev=$(ip route get "$(getent ahostsv4 "$first_host" | awk '{print $1; exit}')" |
-  grep -oE 'dev [^ ]+' | awk '{print $2}')
+# The device carrying our qdisc: from the state file, else any device whose
+# root is a prio 1: with a netem 40: under it (an earlier run that lost it).
+ours() {
+  if [ -s "$STATE_FILE" ]; then cat "$STATE_FILE"; return 0; fi
+  local d
+  for d in /sys/class/net/*; do
+    d=${d##*/}
+    if tc qdisc show dev "$d" | grep -q '^qdisc netem 40: parent 1:4'; then echo "$d"; fi
+  done
+}
+
+off() {
+  local d
+  for d in $(ours); do
+    if tc qdisc show dev "$d" root | grep -q '^qdisc prio 1: root'; then
+      tc qdisc del dev "$d" root
+      echo "latency off on $d"
+    fi
+  done
+  rm -f "$STATE_FILE"
+  systemctl stop "$UNIT.timer" 2>/dev/null || true
+}
+
+# "address port" for every proxy and server URL of REPO
+targets() {
+  local config hostports hp host port a
+  config=$(cvmfs_config showconfig "$REPO")
+  if printf '%s\n' "$config" | grep -qE '^CVMFS_HTTP_PROXY=.*\bauto\b'; then
+    echo "CVMFS_HTTP_PROXY uses auto (WPAD): set the proxies explicitly for the benchmark" >&2
+    return 1
+  fi
+  hostports=$(printf '%s\n' "$config" | grep -E '^CVMFS_(HTTP_PROXY|SERVER_URL)=' |
+    grep -oE "https?://[^;|/\"' ]+" | sed -E 's|^https?://||' | sort -u)
+  for hp in $hostports; do
+    host=${hp%%:*}
+    port=${hp#"$host"}; port=${port#:}
+    [ -n "$port" ] || port=80
+    for a in $(getent ahosts "$host" | awk '{print $1}' | sort -u); do
+      echo "$a $port"
+    done
+  done
+}
 
 case ${1:-} in
   on)
     delay=${2:?usage: $0 on DELAY_MS}
-    tc qdisc del dev "$dev" root 2>/dev/null || true
+    # shellcheck source=/dev/null
+    source "$here/config.env"
+    : "${REPO:?}"
+    off >/dev/null
+    list=$(targets)
+    [ -n "$list" ] || { echo "no proxy or stratum 1 addresses found" >&2; exit 1; }
+    first_v4=$(printf '%s\n' "$list" | awk '$1 !~ /:/ {print $1; exit}')
+    dev=$(ip route get "${first_v4:?no IPv4 address}" | grep -oE 'dev [^ ]+' | awk '{print $2}')
+    root=$(tc qdisc show dev "$dev" root | awk 'NR == 1 {print $2}')
+    case $root in
+      mq | fq_codel | fq | pfifo_fast | noqueue) ;;
+      *) echo "$dev has a custom root qdisc ($root); not replacing it" >&2; exit 1 ;;
+    esac
+    echo "$dev" > "$STATE_FILE"
+    trap 'off' ERR
     # Band 4 is only reachable through the filters below.
     tc qdisc add dev "$dev" root handle 1: prio bands 4
     tc qdisc add dev "$dev" parent 1:4 handle 40: netem delay "${delay}ms" limit 100000
-    for port in $ports; do
-      tc filter add dev "$dev" parent 1:0 protocol ip prio 1 u32 \
-        match ip dport "$port" 0xffff flowid 1:4
-      tc filter add dev "$dev" parent 1:0 protocol ipv6 prio 2 u32 \
-        match ip6 dport "$port" 0xffff flowid 1:4
-    done
-    echo "+${delay} ms on $dev to ports $(printf '%s ' "$ports" | tr '\n' ' ')"
+    while read -r addr port; do
+      if [[ $addr == *:* ]]; then
+        tc filter add dev "$dev" parent 1:0 protocol ipv6 prio 2 u32 \
+          match ip6 dst "$addr/128" match ip6 dport "$port" 0xffff flowid 1:4
+      else
+        tc filter add dev "$dev" parent 1:0 protocol ip prio 1 u32 \
+          match ip dst "$addr/32" match ip dport "$port" 0xffff flowid 1:4
+      fi
+    done <<< "$list"
+    trap - ERR
+    if command -v systemd-run >/dev/null; then
+      systemctl reset-failed "$UNIT.timer" "$UNIT.service" 2>/dev/null || true
+      systemd-run --quiet --unit="$UNIT" --on-active="${BENCH_LATENCY_MAX:-12h}" \
+        "$here/latency.sh" off ||
+        echo "warning: no off timer armed; run latency.sh off yourself" >&2
+    fi
+    echo "+${delay} ms on $dev to $(printf '%s\n' "$list" | wc -l) proxy/stratum 1 address:port pairs"
     ;;
-  off) tc qdisc del dev "$dev" root 2>/dev/null || true; echo "latency off on $dev" ;;
-  show) tc -s qdisc show dev "$dev"; tc filter show dev "$dev" ;;
-  *) echo "usage: $0 on DELAY_MS | off | show" >&2; exit 2 ;;
+  off) off ;;
+  show) for d in $(ours); do tc -s qdisc show dev "$d"; tc filter show dev "$d"; done ;;
+  packets)
+    n=0
+    for d in $(ours); do
+      n=$(tc -s qdisc show dev "$d" | awk '/^qdisc netem 40:/ {f = 1} f && /Sent/ {print $4; exit}')
+    done
+    echo "${n:-0}"
+    ;;
+  *) echo "usage: $0 on DELAY_MS | off | show | packets" >&2; exit 2 ;;
 esac

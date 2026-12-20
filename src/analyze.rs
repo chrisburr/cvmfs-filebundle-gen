@@ -19,10 +19,17 @@
 //! removed from its descendants' bundles; eagerly imported submodules end up
 //! empty and get no spec, lazily loaded ones (scipy.optimize, LbEnv.Bootstrap)
 //! keep their own.
+//!
+//! What the interpreter does before any import is left out: frozen modules
+//! (os, site, codecs, ...) are never read from disk, and modules loaded at
+//! every startup (encodings, .pth hooks) are already fetched by the time any
+//! other trigger fires. Both are found by running the installation's own
+//! interpreter ([`Startup::probe`]).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
+use anyhow::{bail, Context, Result};
 use rayon::prelude::*;
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{Expr, Stmt};
@@ -31,6 +38,7 @@ use walkdir::WalkDir;
 use crate::discover::Layout;
 use crate::elf;
 use crate::pyc::CacheState;
+use crate::spec;
 
 pub struct Bundle {
     /// The file whose open() fires the bundle.
@@ -45,6 +53,65 @@ pub struct Options {
     pub stdlib_module_triggers: bool,
     pub min_files: usize,
     pub max_files: usize,
+}
+
+/// What the interpreter reads, or skips reading, before running any code.
+#[derive(Default)]
+pub struct Startup {
+    /// Sources of frozen modules: compiled into the interpreter, never read.
+    pub frozen: HashSet<PathBuf>,
+    /// Sources and extensions of the modules every startup loads.
+    pub loaded: HashSet<PathBuf>,
+}
+
+const STARTUP_PROBE: &str = r#"
+import sys, _imp
+from importlib.machinery import FrozenImporter
+for name in getattr(_imp, "_frozen_module_names", lambda: ())():
+    spec = FrozenImporter.find_spec(name)
+    path = getattr(getattr(spec, "loader_state", None), "filename", None)
+    if path:
+        print("frozen", path, sep="\t")
+for module in list(sys.modules.values()):
+    spec = getattr(module, "__spec__", None)
+    path = getattr(module, "__file__", None)
+    if path and spec is not None and spec.has_location:
+        print("loaded", path, sep="\t")
+"#;
+
+impl Startup {
+    /// Ask `python` (the installation's own interpreter, run isolated as
+    /// LbEnv runs it) which modules are frozen and which every startup loads.
+    pub fn probe(python: &Path) -> Result<Startup> {
+        let out = std::process::Command::new(python)
+            .args(["-I", "-c", STARTUP_PROBE])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .with_context(|| format!("running {}", python.display()))?;
+        if !out.status.success() {
+            bail!(
+                "{} failed: {}",
+                python.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let mut startup = Startup::default();
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            let Some((kind, path)) = line.split_once('\t') else {
+                continue;
+            };
+            let Ok(path) = Path::new(path).canonicalize() else {
+                continue;
+            };
+            match kind {
+                "frozen" => startup.frozen.insert(path),
+                _ => startup.loaded.insert(path),
+            };
+        }
+        // A frozen module is never read, whether or not startup imports it.
+        startup.loaded.retain(|p| !startup.frozen.contains(p));
+        Ok(startup)
+    }
 }
 
 #[derive(Default)]
@@ -136,7 +203,9 @@ impl Index {
                         insert((dir, name.to_string()), Kind::Namespace, path.to_path_buf());
                     }
                 } else if let Some(stem) = name.strip_suffix(".py") {
-                    if is_identifier(stem) {
+                    // A symlink can't be a trigger (the publisher refuses
+                    // to mark one); the file it points to is indexed itself.
+                    if is_identifier(stem) && entry.file_type().is_file() {
                         sources.push(path.to_path_buf());
                         if stem != "__init__" {
                             insert((dir, stem.to_string()), Kind::Source, path.to_path_buf());
@@ -281,7 +350,7 @@ fn file_edges(index: &Index, file: &Path) -> Vec<Edge> {
                 let Some(mut base) = index.package_of(file) else {
                     continue;
                 };
-                if (level as usize) - 1 > base.len() {
+                if level as usize > base.len() {
                     continue;
                 }
                 base.truncate(base.len() + 1 - level as usize);
@@ -326,6 +395,7 @@ pub fn bundles(
     layout: &Layout,
     repo_root: &Path,
     states: &HashMap<PathBuf, CacheState>,
+    startup: &Startup,
     opts: &Options,
 ) -> (Vec<Bundle>, Summary) {
     let index = Index::build(layout);
@@ -357,12 +427,15 @@ pub fn bundles(
                 .is_some_and(|n| n == "__init__.py" || n == "__main__.py");
             let in_stdlib =
                 layout.stdlib.is_some() && index.root_of(py) == layout.stdlib.as_deref();
-            !rel.components().any(|c| {
-                let c = c.as_os_str();
-                c == "test" || c == "tests"
-            }) && (opts.stdlib_module_triggers || is_package_entry || !in_stdlib)
+            !startup.frozen.contains(*py)
+                && !rel.components().any(|c| {
+                    let c = c.as_os_str();
+                    c == "test" || c == "tests"
+                })
+                && (opts.stdlib_module_triggers || is_package_entry || !in_stdlib)
         })
         .collect();
+    let candidates: HashSet<PathBuf> = triggers.iter().map(|py| trigger_of(py)).collect();
     // Ancestors before descendants, so their emitted bundles are known.
     triggers.sort_by_key(|p| {
         (
@@ -395,17 +468,23 @@ pub fn bundles(
             }
         }
         let mut seen = HashSet::new();
+        // Startup modules are only worth listing in startup modules' bundles.
+        let at_startup = startup.loaded.contains(py);
         // The trigger's own source is read too if its cache is unusable.
-        let mut deps: Vec<PathBuf> = std::iter::once(py)
+        let files: Vec<PathBuf> = std::iter::once(py)
             .chain(sources.iter())
+            .filter(|s| {
+                !startup.frozen.contains(*s) && (at_startup || !startup.loaded.contains(*s))
+            })
             .flat_map(|s| files_of(s))
             .filter(|f| *f != trigger && !covered.contains(f) && seen.insert(f.clone()))
             .collect();
-        if deps.len() > opts.max_files {
-            deps.truncate(opts.max_files);
+        let emitted = files.len() >= opts.min_files;
+        // The cap counts the specs too: it is what the client queues.
+        let (deps, cut) = spec::with_specs(&files, &candidates, opts.max_files);
+        if cut {
             summary.truncated += 1;
         }
-        let emitted = deps.len() >= opts.min_files;
         if py.file_name().is_some_and(|n| n == "__init__.py") {
             let mut set = covered;
             set.extend(files_of(py));
@@ -419,6 +498,16 @@ pub fn bundles(
         } else {
             summary.too_small += 1;
         }
+    }
+    // Drop the specs of candidate triggers that ended up without one.
+    let specs: HashSet<PathBuf> = out
+        .iter()
+        .map(|b| spec::spec_path_for(&b.trigger))
+        .collect();
+    for bundle in &mut out {
+        bundle
+            .deps
+            .retain(|d| !spec::is_spec_name(d) || specs.contains(d) || d.is_file());
     }
     out.sort_by(|a, b| a.trigger.cmp(&b.trigger));
     (out, summary)
