@@ -2,7 +2,7 @@
 # Publish the benchmark variants of LbEnv into the test repository.
 # Run on the test repository's stratum 0 (with lhcb.cern.ch mounted).
 #
-#   publish-variants.sh base          # A, B, C
+#   publish-variants.sh base          # A, B, C, F
 #   publish-variants.sh traced TRACE  # D, E (TRACE from record-trace.sh on B)
 #
 #   A  copy as deployed today (stale and checked-hash caches, no specs)
@@ -10,6 +10,8 @@
 #   C  B + static bundle specs (scan)
 #   D  B + one trace spec on bin/activate covering the whole login
 #   E  C + the trace spec of D
+#   F  B + static specs without plain stdlib-module triggers
+#      (scan --stdlib-triggers packages)
 set -Eeuo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=/dev/null
@@ -48,6 +50,8 @@ variant() {
     A) ;;
     B|D) "$TOOL" compile "$dst" 2>&1 | tee "$LOGS/$v-compile.log" ;;
     C|E) "$TOOL" scan --report "$LOGS/$v-report.json" "$dst" 2>&1 | tee "$LOGS/$v-scan.log" ;;
+    F) "$TOOL" scan --stdlib-triggers packages --report "$LOGS/$v-report.json" "$dst" 2>&1 |
+         tee "$LOGS/$v-scan.log" ;;
   esac
   case $v in
     D|E) trace_spec "$v" "$trace" 2>&1 | tee "$LOGS/$v-trace.log" ;;
@@ -57,7 +61,7 @@ variant() {
 }
 
 case ${1:-} in
-  base) for v in A B C; do variant "$v"; done ;;
+  base) for v in A B C F; do variant "$v"; done ;;
   traced)
     trace=$(readlink -f "${2:?usage: $0 traced TRACE_FILE}")
     for v in D E; do variant "$v" "$trace"; done ;;

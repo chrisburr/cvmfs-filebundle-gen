@@ -58,15 +58,26 @@ def main():
                 seen.add(rel)
                 opened.append(rel)
 
+    def spec_of(trigger):
+        d, _, name = trigger.rpartition("/")
+        return f"{d}/.cvmfsbundle-{name}.cvmfsbundle"
+
+    adding = 0
     queued = set()
     fired = []
     covered = 0
+    spec_hits = 0
     for rel in opened:
         if rel in queued:
             covered += 1
         if rel in bundles:
             fired.append(rel)
+            spec_hits += spec_of(rel) in queued
+            later = set(opened[opened.index(rel) + 1:])
+            adding += any(d not in queued and d in later for d in bundles[rel])
             queued.update(bundles[rel])
+    specs_queued = {q for q in queued if os.path.basename(q).startswith(".cvmfsbundle-")}
+    queued -= specs_queued
     result = {
         "opened": len(opened),
         "triggers_fired": len(fired),
@@ -74,6 +85,9 @@ def main():
         "coverage": round(covered / len(opened), 3) if opened else 0,
         "prefetched": len(queued),
         "prefetched_unused": len(queued - seen),
+        "specs_prefetched": len(specs_queued),
+        "spec_loads_cached": spec_hits,
+        "triggers_adding_files": adding,
         "first_trigger_index": opened.index(fired[0]) if fired else None,
     }
     if args.json:

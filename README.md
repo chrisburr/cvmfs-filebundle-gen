@@ -58,6 +58,11 @@ spec, while lazily loaded ones (`scipy.optimize`, the
 truncated, least urgent last: the client's prefetch queue silently drops
 entries beyond roughly 600 in flight.
 
+When a bundle contains another trigger, that trigger's spec is listed right
+after it. The client loads specs one at a time on a single dispatcher
+thread; prefetched, a spec load is a cache hit instead of a round trip, so a
+burst of triggers whose files were themselves prefetched clears quickly.
+
 Specs are named `.cvmfsbundle-<trigger>.cvmfsbundle`, so tools that scan by
 extension (Lmod for `*.lua`) ignore them. A hand-written spec (of either name
 form) is never overwritten without `--force`; generated specs carry a
@@ -95,6 +100,9 @@ Dependency paths are absolute from the repository root, detected from
   interpreter (`auto`: when `<prefix>/bin/python3.X` exists).
 - `--no-compile`: bundle what clients read today without writing caches.
 - `--no-cross-package`: follow imports only within the trigger's package.
+- `--stdlib-triggers all|packages`: `packages` writes no specs for plain
+  standard-library modules (`typing`, `re`, `shutil`), which an earlier
+  bundle has nearly always prefetched already.
 
 ## Known limitations
 

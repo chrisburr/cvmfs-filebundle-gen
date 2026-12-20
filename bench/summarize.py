@@ -26,9 +26,10 @@ failed = [r for r in rows if r["ok"] != "1"]
 groups = defaultdict(list)
 for r in rows:
     if r["ok"] == "1":
-        groups[(int(r["latency_ms"]), r["scenario"], r["variant"])].append(r)
+        scenario = r["scenario"] + (" (strace)" if r.get("traced") == "1" else "")
+        groups[(int(r["latency_ms"]), scenario, r["variant"])].append(r)
 
-scenarios = ["cold", "warmcat", "warm"]
+scenarios = [s + t for t in ("", " (strace)") for s in ("cold", "warmcat", "warm")]
 for lat in sorted({k[0] for k in groups}):
     for sc in [s for s in scenarios if any(k[:2] == (lat, s) for k in groups)]:
         print(f"\n### +{lat} ms, {sc}\n")

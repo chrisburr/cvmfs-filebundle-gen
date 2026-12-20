@@ -41,6 +41,8 @@ pub struct Bundle {
 
 pub struct Options {
     pub follow_cross_package: bool,
+    /// Plain (non-package) standard-library modules get specs too.
+    pub stdlib_module_triggers: bool,
     pub min_files: usize,
     pub max_files: usize,
 }
@@ -350,10 +352,15 @@ pub fn bundles(
                 .root_of(py)
                 .and_then(|r| py.strip_prefix(r).ok())
                 .unwrap_or(py);
+            let is_package_entry = py
+                .file_name()
+                .is_some_and(|n| n == "__init__.py" || n == "__main__.py");
+            let in_stdlib =
+                layout.stdlib.is_some() && index.root_of(py) == layout.stdlib.as_deref();
             !rel.components().any(|c| {
                 let c = c.as_os_str();
                 c == "test" || c == "tests"
-            })
+            }) && (opts.stdlib_module_triggers || is_package_entry || !in_stdlib)
         })
         .collect();
     // Ancestors before descendants, so their emitted bundles are known.

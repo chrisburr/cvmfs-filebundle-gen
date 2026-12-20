@@ -78,6 +78,12 @@ struct ScanArgs {
     /// 0.2: other packages' files are listed but not followed
     #[arg(long)]
     no_cross_package: bool,
+    /// Which standard-library modules get specs: `packages` keeps only
+    /// package __init__/__main__ triggers. Plain stdlib modules (typing, re,
+    /// shutil) are nearly always prefetched by an earlier bundle, so their
+    /// specs mostly add spec loads to the client's single dispatcher thread
+    #[arg(long, value_enum, default_value_t = StdlibTriggers::All)]
+    stdlib_triggers: StdlibTriggers,
     /// Write every bundle (trigger and dependencies) to this JSON file
     #[arg(long)]
     report: Option<PathBuf>,
@@ -98,6 +104,12 @@ struct TraceArgs {
     dry_run: bool,
     #[arg(long)]
     force: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum StdlibTriggers {
+    All,
+    Packages,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -224,6 +236,7 @@ fn scan(args: &ScanArgs) -> Result<()> {
     };
     let opts = analyze::Options {
         follow_cross_package: !args.no_cross_package,
+        stdlib_module_triggers: args.stdlib_triggers == StdlibTriggers::All,
         min_files: args.min_files,
         max_files: args.max_files,
     };
@@ -234,11 +247,13 @@ fn scan(args: &ScanArgs) -> Result<()> {
         eprintln!("analysing {}", layout.site_packages.display());
         let states = compile_layout(&layout, &args.compile, !args.no_compile)?;
         let (bundles, summary) = analyze::bundles(&layout, &repo_root, &states, &opts);
+        let triggers: HashSet<PathBuf> = bundles.iter().map(|b| b.trigger.clone()).collect();
 
         let mut written: HashSet<PathBuf> = HashSet::new();
         let mut foreign = 0;
         for bundle in &bundles {
-            match writer.write(&bundle.trigger, &bundle.deps)? {
+            let deps = spec::with_specs(&bundle.deps, &triggers);
+            match writer.write(&bundle.trigger, &deps)? {
                 spec::Outcome::Written(p) => {
                     written.insert(p);
                 }
@@ -253,8 +268,7 @@ fn scan(args: &ScanArgs) -> Result<()> {
             if args.report.is_some() {
                 report.push(ReportEntry {
                     trigger: writer.repo_path(&bundle.trigger)?,
-                    dependencies: bundle
-                        .deps
+                    dependencies: deps
                         .iter()
                         .map(|d| writer.repo_path(d))
                         .collect::<Result<_>>()?,
@@ -333,6 +347,9 @@ fn trace(args: &TraceArgs) -> Result<()> {
             deps.len()
         );
     }
+    // Files that are triggers of specs already in the repository bring
+    // their spec along, so loading it on the client is a cache hit.
+    let deps = spec::with_specs(&deps, &HashSet::new());
     let writer = spec::SpecWriter {
         repo_root,
         dry_run: args.dry_run,

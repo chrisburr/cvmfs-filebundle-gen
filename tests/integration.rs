@@ -330,3 +330,44 @@ fn trace_writes_one_spec_in_open_order() {
         ["/b", "/a", "/dir/c"]
     );
 }
+
+#[test]
+fn bundles_prefetch_the_specs_of_triggers_they_contain() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sp = build_tree(tmp.path());
+    scan(tmp.path(), &["--min-files", "1"]);
+    // otherpkg has a spec of its own (nothing imports it first), and its
+    // trigger is in mypkg's bundle: the spec must follow the trigger.
+    let other = pyc(&sp.join("otherpkg/__init__.py"));
+    assert!(spec_for(&other).is_file());
+    let deps = deps(&spec_for(&pyc(&sp.join("mypkg/__init__.py"))));
+    let at = deps
+        .iter()
+        .position(|d| d == &format!("{BASE}/otherpkg/__pycache__/__init__.cpython-312.pyc"))
+        .unwrap();
+    assert_eq!(
+        deps[at + 1],
+        format!("{BASE}/otherpkg/__pycache__/.cvmfsbundle-__init__.cpython-312.pyc.cvmfsbundle")
+    );
+}
+
+#[test]
+fn stdlib_triggers_packages_skips_plain_stdlib_modules() {
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("env/lib/python3.12");
+    write(&lib.join("os.py"), "");
+    for m in ["a", "b", "c", "d"] {
+        write(&lib.join(format!("{m}.py")), "");
+    }
+    write(&lib.join("plainmod.py"), "import a, b, c, d\n");
+    write(&lib.join("stdpkg/__init__.py"), "import a, b, c, d\n");
+    write(&lib.join("site-packages/sitemod.py"), "import a, b, c, d\n");
+    let cache = |p: &str| pyc(&lib.join(p));
+
+    scan(tmp.path(), &[]);
+    assert!(spec_for(&cache("plainmod.py")).is_file());
+    scan(tmp.path(), &["--stdlib-triggers", "packages"]);
+    assert!(!spec_for(&cache("plainmod.py")).exists());
+    assert!(spec_for(&cache("stdpkg/__init__.py")).is_file());
+    assert!(spec_for(&cache("site-packages/sitemod.py")).is_file());
+}

@@ -120,6 +120,28 @@ impl SpecWriter {
     }
 }
 
+/// `deps` with the spec file of every dependency that is itself a trigger
+/// (one of `planned`, or with a spec already on disk) inserted right after
+/// it. The client loads a trigger's spec through the cache when the trigger
+/// fires; prefetched alongside the trigger, that load is a cache hit instead
+/// of a round trip on its single dispatcher thread.
+pub fn with_specs(deps: &[PathBuf], planned: &HashSet<PathBuf>) -> Vec<PathBuf> {
+    let mut out = Vec::with_capacity(deps.len());
+    for dep in deps {
+        out.push(dep.clone());
+        let suffixed = spec_path_for(dep);
+        if planned.contains(dep) || suffixed.is_file() {
+            out.push(suffixed);
+        } else {
+            let plain = plain_spec_path_for(dep);
+            if plain.is_file() {
+                out.push(plain);
+            }
+        }
+    }
+    out
+}
+
 /// The origin of a spec written by this tool, or None for anything else.
 fn read_ours(path: &Path) -> Option<Origin> {
     let content = fs::read_to_string(path).ok()?;
