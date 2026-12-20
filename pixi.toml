@@ -4,7 +4,7 @@ channels = ["conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
 
 [dependencies]
-rust = ">=1.83"
+rust = ">=1.96"
 compilers = "*"
 
 [tasks]

@@ -1,223 +1,548 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+//! Static import analysis of one Python installation, and the bundles
+//! derived from it.
+//!
+//! Every module is parsed once into an import graph resolved along the
+//! installation's real search path (stdlib, lib-dynload, site-packages,
+//! including namespace packages). A bundle for a module is the set of files
+//! importing it reads, in the order they are needed:
+//!
+//! - module-level imports are followed transitively, across packages, since
+//!   they all execute at import time (imports under `if TYPE_CHECKING:` never
+//!   execute and are ignored);
+//! - imports inside function bodies are followed only within the trigger's
+//!   own package, after everything eager: they are the likely-soon set;
+//! - PEP 810 `lazy import` targets are excluded: they load at first use,
+//!   when opening them fires their own trigger.
+//!
+//! Every module is a candidate trigger. Python imports parent packages
+//! first, so whatever an ancestor package's bundle already prefetches is
+//! removed from its descendants' bundles; eagerly imported submodules end up
+//! empty and get no spec, lazily loaded ones (scipy.optimize, LbEnv.Bootstrap)
+//! keep their own.
+
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use rayon::prelude::*;
 use ruff_python_ast::visitor::{self, Visitor};
 use ruff_python_ast::{Expr, Stmt};
+use walkdir::WalkDir;
 
-/// One bundle: a trigger file (a package's __init__.py) and the set of files
-/// statically reachable from it within the same top-level package.
+use crate::discover::Layout;
+use crate::elf;
+use crate::pyc::CacheState;
+
 pub struct Bundle {
+    /// The file whose open() fires the bundle.
     pub trigger: PathBuf,
-    pub deps: BTreeSet<PathBuf>,
+    /// Files to prefetch, most urgent first.
+    pub deps: Vec<PathBuf>,
 }
 
-/// Analyse every package and subpackage (a directory with an __init__.py) in
-/// a site-packages directory. Cross-package imports are intentionally not
-/// followed: importing another package opens its __init__.py, which is its
-/// own bundle trigger, so prefetching chains naturally. Subpackage triggers
-/// are what make lazily-loaded libraries work: `import scipy.optimize` opens
-/// scipy/optimize/__init__.py, firing the optimize bundle, even though
-/// scipy's own __init__.py never eagerly imports it.
-pub fn analyze_site_packages(site_packages: &Path) -> Vec<Bundle> {
-    let mut triggers: Vec<(String, PathBuf)> = Vec::new();
-    let Ok(entries) = fs::read_dir(site_packages) else {
+pub struct Options {
+    pub follow_cross_package: bool,
+    pub min_files: usize,
+    pub max_files: usize,
+}
+
+#[derive(Default)]
+pub struct Summary {
+    pub modules: usize,
+    pub too_small: usize,
+    pub truncated: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Kind {
+    Package,
+    Extension,
+    Source,
+    Namespace,
+}
+
+/// Every importable name in the installation, keyed by (directory, name).
+struct Index {
+    search: Vec<PathBuf>,
+    entries: HashMap<(PathBuf, String), (Kind, PathBuf)>,
+    /// All importable .py files.
+    sources: Vec<PathBuf>,
+}
+
+fn is_identifier(name: &str) -> bool {
+    let mut chars = name.chars();
+    chars.next().is_some_and(|c| c == '_' || c.is_alphabetic())
+        && chars.all(|c| c == '_' || c.is_alphanumeric())
+}
+
+/// `name.cpython-312-x86_64-linux-gnu.so` -> (name, rank); lower rank wins
+/// as CPython tries the specific suffix before abi3 and the bare one.
+fn extension_name<'a>(file: &'a str, tag: &str) -> Option<(&'a str, u8)> {
+    let base = file.strip_suffix(".so")?;
+    if let Some((name, rest)) = base.split_once('.') {
+        if rest == tag || rest.starts_with(&format!("{tag}-")) {
+            return Some((name, 0));
+        }
+        if rest == "abi3" {
+            return Some((name, 1));
+        }
+        return None;
+    }
+    Some((base, 2))
+}
+
+impl Index {
+    fn build(layout: &Layout) -> Index {
+        let search = layout.search_path();
+        let tag = layout.target.cache_tag();
+        let mut entries: HashMap<(PathBuf, String), (Kind, PathBuf)> = HashMap::new();
+        let mut extensions: HashMap<(PathBuf, String), (u8, PathBuf)> = HashMap::new();
+        let mut sources = Vec::new();
+        let mut insert = |key: (PathBuf, String), kind: Kind, path: PathBuf| {
+            let rank = |k: Kind| match k {
+                Kind::Package => 0,
+                Kind::Extension => 1,
+                Kind::Source => 2,
+                Kind::Namespace => 3,
+            };
+            match entries.get(&key) {
+                Some((existing, _)) if rank(*existing) <= rank(kind) => {}
+                _ => {
+                    entries.insert(key, (kind, path));
+                }
+            }
+        };
+        for root in &search {
+            let walker = WalkDir::new(root).into_iter().filter_entry(|e| {
+                e.depth() == 0
+                    || !e.file_type().is_dir()
+                    || e.file_name().to_str().is_some_and(is_identifier)
+            });
+            for entry in walker.filter_map(|e| e.ok()) {
+                if entry.depth() == 0 {
+                    continue;
+                }
+                let path = entry.path();
+                let dir = path.parent().unwrap().to_path_buf();
+                let Some(name) = entry.file_name().to_str() else {
+                    continue;
+                };
+                if entry.file_type().is_dir() {
+                    let init = path.join("__init__.py");
+                    if init.is_file() {
+                        insert((dir, name.to_string()), Kind::Package, init);
+                    } else {
+                        insert((dir, name.to_string()), Kind::Namespace, path.to_path_buf());
+                    }
+                } else if let Some(stem) = name.strip_suffix(".py") {
+                    if is_identifier(stem) {
+                        sources.push(path.to_path_buf());
+                        if stem != "__init__" {
+                            insert((dir, stem.to_string()), Kind::Source, path.to_path_buf());
+                        }
+                    }
+                } else if let Some((stem, rank)) = extension_name(name, &tag) {
+                    let key = (dir, stem.to_string());
+                    if extensions.get(&key).is_none_or(|(r, _)| rank < *r) {
+                        extensions.insert(key, (rank, path.to_path_buf()));
+                    }
+                }
+            }
+        }
+        for (key, (_, path)) in extensions {
+            insert(key, Kind::Extension, path);
+        }
+        sources.sort();
+        Index {
+            search,
+            entries,
+            sources,
+        }
+    }
+
+    /// Resolve a dotted module path the way the import system does, returning
+    /// the file executed for each prefix that resolves (a.b.c imports a, then
+    /// a.b, then a.b.c); namespace packages execute no file (None).
+    fn resolve(&self, parts: &[String]) -> Vec<Option<PathBuf>> {
+        let mut files = Vec::new();
+        let mut locations: Vec<PathBuf> = self.search.clone();
+        for part in parts {
+            let mut namespaces = Vec::new();
+            let mut found = None;
+            for loc in &locations {
+                match self.entries.get(&(loc.clone(), part.clone())) {
+                    Some((Kind::Namespace, dir)) => namespaces.push(dir.clone()),
+                    Some((kind, file)) => {
+                        found = Some((*kind, file.clone()));
+                        break;
+                    }
+                    None => {}
+                }
+            }
+            match found {
+                Some((Kind::Package, init)) => {
+                    locations = vec![init.parent().unwrap().to_path_buf()];
+                    files.push(Some(init));
+                }
+                Some((_, file)) => {
+                    files.push(Some(file));
+                    locations = Vec::new();
+                }
+                None if !namespaces.is_empty() => {
+                    files.push(None);
+                    locations = namespaces;
+                }
+                None => break,
+            }
+        }
+        files
+    }
+
+    /// The dotted package a file's relative imports resolve against.
+    fn package_of(&self, file: &Path) -> Option<Vec<String>> {
+        let root = self
+            .search
+            .iter()
+            .filter(|r| file.starts_with(r))
+            .max_by_key(|r| r.components().count())?;
+        let rel = file.strip_prefix(root).ok()?;
+        let mut parts: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        parts.pop()?;
+        Some(parts)
+    }
+
+    fn root_of(&self, file: &Path) -> Option<&Path> {
+        self.search
+            .iter()
+            .filter(|r| file.starts_with(r))
+            .max_by_key(|r| r.components().count())
+            .map(PathBuf::as_path)
+    }
+}
+
+struct Edge {
+    target: PathBuf,
+    /// Executed at import time (module level, including class bodies).
+    eager: bool,
+    /// PEP 810 `lazy import`.
+    deferred: bool,
+}
+
+struct Graph {
+    edges: HashMap<PathBuf, Vec<Edge>>,
+    libraries: HashMap<PathBuf, Vec<PathBuf>>,
+}
+
+impl Graph {
+    fn build(index: &Index, layout: &Layout, repo_root: &Path) -> Graph {
+        let edges: HashMap<PathBuf, Vec<Edge>> = index
+            .sources
+            .par_iter()
+            .map(|file| (file.clone(), file_edges(index, file)))
+            .collect();
+        let extensions: HashSet<&PathBuf> = edges
+            .values()
+            .flatten()
+            .map(|e| &e.target)
+            .filter(|t| t.extension().is_some_and(|x| x == "so"))
+            .collect();
+        let libraries = extensions
+            .into_par_iter()
+            .map(|so| {
+                let libs = elf::needed_closure(so, layout.libdir.as_deref(), repo_root);
+                (so.clone(), libs)
+            })
+            .collect();
+        Graph { edges, libraries }
+    }
+}
+
+fn file_edges(index: &Index, file: &Path) -> Vec<Edge> {
+    let Ok(source) = std::fs::read_to_string(file) else {
         return Vec::new();
     };
-    for entry in entries.filter_map(|e| e.ok()) {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
+    // Unparseable files (Python 2 leftovers, templates) import nothing.
+    let Ok(imports) = collect_imports(&source) else {
+        return Vec::new();
+    };
+    let mut edges = Vec::new();
+    for import in imports {
+        let (module, names) = match import.kind {
+            ImportKind::Absolute { module, names } => (module, names),
+            ImportKind::Relative {
+                level,
+                module,
+                names,
+            } => {
+                let Some(mut base) = index.package_of(file) else {
+                    continue;
+                };
+                if (level as usize) - 1 > base.len() {
+                    continue;
+                }
+                base.truncate(base.len() + 1 - level as usize);
+                base.extend(module);
+                (base, names)
+            }
         };
-        if name == "__pycache__"
-            || name.ends_with(".dist-info")
-            || name.ends_with(".egg-info")
-            || name.ends_with(".libs")
-        {
+        if module.is_empty() {
             continue;
         }
-        // Namespace packages (no __init__.py) have no trigger file; skip.
-        if !path.join("__init__.py").is_file() {
-            continue;
-        }
-        // Every nested package directory is a trigger of its own, resolved
-        // against the same top-level package.
-        for sub in walkdir::WalkDir::new(&path)
-            .into_iter()
-            .filter_entry(|e| e.file_name() != "__pycache__")
-            .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_dir())
-        {
-            if sub.path().join("__init__.py").is_file() {
-                triggers.push((name.to_string(), sub.path().to_path_buf()));
-            }
-        }
-    }
-    triggers.sort();
-
-    // First wave: every package __init__.py. Closures may discover
-    // lazily-imported plain modules (PEP 810), which become triggers of
-    // their own in later waves, and may themselves reveal more.
-    let mut seen: BTreeSet<PathBuf> = triggers
-        .iter()
-        .map(|(_, dir)| dir.join("__init__.py"))
-        .collect();
-    let mut wave: Vec<(String, PathBuf, PathBuf)> = triggers
-        .into_iter()
-        .map(|(name, dir)| {
-            let seed = dir.join("__init__.py");
-            (name, dir, seed)
-        })
-        .collect();
-    let mut bundles: Vec<Bundle> = Vec::new();
-    while !wave.is_empty() {
-        let results: Vec<(Bundle, BTreeSet<PathBuf>)> = wave
-            .par_iter()
-            .map(|(name, boundary, seed)| file_closure(site_packages, name, boundary, seed.clone()))
-            .collect();
-        wave = Vec::new();
-        for (bundle, lazy_modules) in results {
-            for module in lazy_modules {
-                if !seen.insert(module.clone()) {
-                    continue;
-                }
-                let Ok(rel) = module.strip_prefix(site_packages) else {
-                    continue;
-                };
-                let Some(name) = rel
-                    .components()
-                    .next()
-                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
-                else {
-                    continue;
-                };
-                let Some(boundary) = module.parent().map(Path::to_path_buf) else {
-                    continue;
-                };
-                wave.push((name, boundary, module));
-            }
-            bundles.push(bundle);
-        }
-    }
-
-    // Python imports parent packages before their children, so by the time a
-    // nested __init__.py is opened, every ancestor trigger has already
-    // fired. A subpackage that appears in an ancestor's bundle is eagerly
-    // imported and fully covered by it — writing a spec for it would only
-    // add a redundant trigger on the critical path. Only the first
-    // __init__.py past a lazy boundary needs a spec of its own.
-    let dropped: BTreeSet<PathBuf> = {
-        let by_trigger: BTreeMap<&Path, &BTreeSet<PathBuf>> = bundles
-            .iter()
-            .map(|b| (b.trigger.as_path(), &b.deps))
-            .collect();
-        let covered_by_ancestor = |trigger: &Path| {
-            // For an __init__.py the containing directory is its own trigger;
-            // for a plain module the containing package is the first ancestor.
-            let mut dir = if trigger.file_name().is_some_and(|n| n == "__init__.py") {
-                trigger.parent().and_then(|d| d.parent())
-            } else {
-                trigger.parent()
-            };
-            while let Some(ancestor) = dir {
-                if !ancestor.starts_with(site_packages) || ancestor == site_packages {
-                    break;
-                }
-                if let Some(deps) = by_trigger.get(ancestor.join("__init__.py").as_path()) {
-                    if deps.contains(trigger) {
-                        return true;
+        let resolved = index.resolve(&module);
+        let complete = resolved.len() == module.len();
+        let mut targets: Vec<PathBuf> = resolved.into_iter().flatten().collect();
+        // In `from a.b import x`, x may be a submodule a/b/x.py rather than
+        // an attribute; include it when it resolves to a file.
+        if complete {
+            for name in &names {
+                let mut candidate = module.clone();
+                candidate.push(name.clone());
+                let mut sub = index.resolve(&candidate);
+                if sub.len() == candidate.len() {
+                    if let Some(Some(file)) = sub.pop() {
+                        targets.push(file);
                     }
                 }
-                dir = ancestor.parent();
             }
-            false
-        };
-        bundles
-            .iter()
-            .filter(|b| covered_by_ancestor(&b.trigger))
-            .map(|b| b.trigger.clone())
-            .collect()
-    };
-
-    let mut kept: Vec<Bundle> = bundles
-        .into_iter()
-        .filter(|b| !dropped.contains(&b.trigger))
-        .collect();
-    kept.sort_by(|a, b| a.trigger.cmp(&b.trigger));
-    kept
+        }
+        for target in targets {
+            edges.push(Edge {
+                target,
+                eager: import.eager,
+                deferred: import.deferred,
+            });
+        }
+    }
+    edges
 }
 
-/// Breadth-first closure over package-local imports starting from a trigger
-/// file (a package's __init__.py or a lazily-imported module). The closure
-/// inlines only the trigger's own subtree (descending through nested
-/// __init__.py files, i.e. eagerly imported children); files outside the
-/// subtree are listed as dependencies without being parsed — opening those
-/// files fires their own triggers, so prefetching chains instead of every
-/// bundle inlining the eager closure of half the library.
-///
-/// PEP 810 `lazy` imports load nothing until first use, so their targets are
-/// excluded from the bundle; lazily-imported plain modules are returned
-/// separately as candidate triggers of their own.
-fn file_closure(
-    site_packages: &Path,
-    pkg_name: &str,
-    boundary: &Path,
-    trigger: PathBuf,
-) -> (Bundle, BTreeSet<PathBuf>) {
-    let mut deps: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut lazy_modules: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut parsed: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut queue: Vec<PathBuf> = vec![trigger.clone()];
+/// Build bundles for every module in a layout. `states` says which files a
+/// client reads for each source (cache, source, or both).
+pub fn bundles(
+    layout: &Layout,
+    repo_root: &Path,
+    states: &HashMap<PathBuf, CacheState>,
+    opts: &Options,
+) -> (Vec<Bundle>, Summary) {
+    let index = Index::build(layout);
+    let graph = Graph::build(&index, layout, repo_root);
+    let target = &layout.target;
+    let files_of = |py: &Path| -> Vec<PathBuf> {
+        if py.extension().is_some_and(|x| x == "py") {
+            let state = states.get(py).copied().unwrap_or(CacheState::Missing);
+            state.files(py, &target.pyc_path(py))
+        } else {
+            vec![py.to_path_buf()]
+        }
+    };
+    let trigger_of = |py: &Path| -> PathBuf {
+        let state = states.get(py).copied().unwrap_or(CacheState::Missing);
+        state.trigger(py, &target.pyc_path(py))
+    };
 
-    while let Some(file) = queue.pop() {
-        if !parsed.insert(file.clone()) {
+    let mut triggers: Vec<&PathBuf> = index
+        .sources
+        .iter()
+        .filter(|py| {
+            let rel = index
+                .root_of(py)
+                .and_then(|r| py.strip_prefix(r).ok())
+                .unwrap_or(py);
+            !rel.components().any(|c| {
+                let c = c.as_os_str();
+                c == "test" || c == "tests"
+            })
+        })
+        .collect();
+    // Ancestors before descendants, so their emitted bundles are known.
+    triggers.sort_by_key(|p| {
+        (
+            p.components().count(),
+            p.file_name() != Some("__init__.py".as_ref()),
+            (*p).clone(),
+        )
+    });
+
+    let closures: Vec<Vec<PathBuf>> = triggers
+        .par_iter()
+        .map(|t| closure(&graph, t, opts.follow_cross_package))
+        .collect();
+
+    let mut summary = Summary {
+        modules: triggers.len(),
+        ..Default::default()
+    };
+    // Files already prefetched (or opened) once a package's __init__ ran:
+    // keyed by the package's __init__.py.
+    let mut covered_by: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
+    let mut out = Vec::new();
+    for (py, sources) in triggers.into_iter().zip(closures) {
+        let trigger = trigger_of(py);
+        let mut covered: HashSet<PathBuf> = HashSet::new();
+        for ancestor in ancestor_inits(&index, py) {
+            match covered_by.get(&ancestor) {
+                Some(set) => covered.extend(set.iter().cloned()),
+                None => covered.extend(files_of(&ancestor)),
+            }
+        }
+        let mut seen = HashSet::new();
+        // The trigger's own source is read too if its cache is unusable.
+        let mut deps: Vec<PathBuf> = std::iter::once(py)
+            .chain(sources.iter())
+            .flat_map(|s| files_of(s))
+            .filter(|f| *f != trigger && !covered.contains(f) && seen.insert(f.clone()))
+            .collect();
+        if deps.len() > opts.max_files {
+            deps.truncate(opts.max_files);
+            summary.truncated += 1;
+        }
+        let emitted = deps.len() >= opts.min_files;
+        if py.file_name().is_some_and(|n| n == "__init__.py") {
+            let mut set = covered;
+            set.extend(files_of(py));
+            if emitted {
+                set.extend(deps.iter().cloned());
+            }
+            covered_by.insert(py.clone(), set);
+        }
+        if emitted {
+            out.push(Bundle { trigger, deps });
+        } else {
+            summary.too_small += 1;
+        }
+    }
+    out.sort_by(|a, b| a.trigger.cmp(&b.trigger));
+    (out, summary)
+}
+
+/// The `__init__.py` of every package that is imported before `py`,
+/// outermost first: for pkg/sub/mod.py that is pkg and pkg.sub; for
+/// pkg/sub/__init__.py just pkg; pkg/__main__.py runs after pkg.
+fn ancestor_inits(index: &Index, py: &Path) -> Vec<PathBuf> {
+    let Some(root) = index.root_of(py) else {
+        return Vec::new();
+    };
+    let mut dir = if py.file_name().is_some_and(|n| n == "__init__.py") {
+        py.parent().and_then(Path::parent)
+    } else {
+        py.parent()
+    };
+    let mut inits = Vec::new();
+    while let Some(d) = dir {
+        if d == root || !d.starts_with(root) {
+            break;
+        }
+        let init = d.join("__init__.py");
+        if init.is_file() {
+            inits.push(init);
+        }
+        dir = d.parent();
+    }
+    inits.reverse();
+    inits
+}
+
+/// The modules (and shared libraries) importing `trigger` loads, most
+/// urgent first: the eager closure in breadth-first order, then what
+/// function-level imports within the trigger's own package add.
+fn closure(graph: &Graph, trigger: &Path, follow_cross_package: bool) -> Vec<PathBuf> {
+    // A package trigger owns its directory; a plain module only itself.
+    let boundary = match trigger.file_name().and_then(|n| n.to_str()) {
+        Some("__init__.py" | "__main__.py") => trigger.parent(),
+        _ => None,
+    };
+    let in_subtree = |p: &Path| match boundary {
+        Some(b) => p.starts_with(b),
+        None => p == trigger,
+    };
+
+    #[derive(Clone, Copy, PartialEq)]
+    struct Visit {
+        eager: bool,
+        expand: bool,
+    }
+    let mut order: Vec<PathBuf> = Vec::new();
+    let mut visited: HashMap<PathBuf, Visit> = HashMap::new();
+    let mut eager_q: VecDeque<(PathBuf, Visit)> = VecDeque::new();
+    let mut lazy_q: VecDeque<(PathBuf, Visit)> = VecDeque::new();
+    eager_q.push_back((
+        trigger.to_path_buf(),
+        Visit {
+            eager: true,
+            expand: true,
+        },
+    ));
+
+    while let Some((node, visit)) = eager_q.pop_front().or_else(|| lazy_q.pop_front()) {
+        match visited.get(&node) {
+            // Already handled at least as thoroughly.
+            Some(prev) if (prev.eager || !visit.eager) && (prev.expand || !visit.expand) => {
+                continue
+            }
+            Some(_) => {}
+            None => order.push(node.clone()),
+        }
+        let merged = visited.get(&node).map_or(visit, |prev| Visit {
+            eager: prev.eager || visit.eager,
+            expand: prev.expand || visit.expand,
+        });
+        visited.insert(node.clone(), merged);
+        if !visit.expand {
             continue;
         }
-        let Ok(source) = fs::read_to_string(&file) else {
+        if let Some(libs) = graph.libraries.get(&node) {
+            for lib in libs {
+                if !visited.contains_key(lib) {
+                    visited.insert(
+                        lib.clone(),
+                        Visit {
+                            eager: true,
+                            expand: true,
+                        },
+                    );
+                    order.push(lib.clone());
+                }
+            }
+        }
+        let Some(edges) = graph.edges.get(&node) else {
             continue;
         };
-        let imports = match collect_imports(&source) {
-            Ok(imports) => imports,
-            Err(err) => {
-                eprintln!("  warning: failed to parse {}: {err}", file.display());
+        for edge in edges {
+            if edge.deferred {
                 continue;
             }
-        };
-        for import in &imports {
-            for target in resolve_import(site_packages, pkg_name, &file, &import.kind) {
-                if import.lazy {
-                    // Reification runs the normal import machinery: package
-                    // __init__.py files along the path are triggers already,
-                    // but a plain module needs a trigger of its own.
-                    if target.extension().is_some_and(|e| e == "py")
-                        && target.file_name().is_some_and(|n| n != "__init__.py")
-                    {
-                        lazy_modules.insert(target);
-                    }
-                    continue;
+            let child = if edge.eager {
+                Visit {
+                    eager: visit.eager,
+                    expand: follow_cross_package || in_subtree(&edge.target),
                 }
-                let descend =
-                    target.extension().is_some_and(|e| e == "py") && target.starts_with(boundary);
-                if deps.insert(target.clone()) && descend {
-                    queue.push(target);
+            } else if in_subtree(&node) && in_subtree(&edge.target) {
+                Visit {
+                    eager: false,
+                    expand: true,
                 }
+            } else {
+                continue;
+            };
+            if child.eager {
+                eager_q.push_back((edge.target.clone(), child));
+            } else {
+                lazy_q.push_back((edge.target.clone(), child));
             }
         }
     }
-
-    deps.remove(&trigger);
-    (Bundle { trigger, deps }, lazy_modules)
+    order.retain(|p| p != trigger);
+    order
 }
 
 /// A single import statement, normalised.
 struct Import {
-    /// PEP 810 `lazy import` / `lazy from ... import`: nothing loads until
-    /// first use, so the target is a trigger of its own, not a dependency.
-    lazy: bool,
+    /// Runs when the containing module is imported (not inside a function).
+    eager: bool,
+    /// PEP 810 `lazy import` / `lazy from ... import`.
+    deferred: bool,
     kind: ImportKind,
 }
 
@@ -240,17 +565,45 @@ fn dotted(name: &str) -> Vec<String> {
     name.split('.').map(str::to_string).collect()
 }
 
+#[derive(Default)]
 struct ImportCollector {
     imports: Vec<Import>,
+    function_depth: usize,
+}
+
+fn is_type_checking(test: &Expr) -> bool {
+    match test {
+        Expr::Name(name) => name.id.as_str() == "TYPE_CHECKING",
+        Expr::Attribute(attr) => attr.attr.as_str() == "TYPE_CHECKING",
+        _ => false,
+    }
 }
 
 impl Visitor<'_> for ImportCollector {
     fn visit_stmt(&mut self, stmt: &Stmt) {
+        let eager = self.function_depth == 0;
         match stmt {
+            Stmt::FunctionDef(_) => {
+                self.function_depth += 1;
+                visitor::walk_stmt(self, stmt);
+                self.function_depth -= 1;
+                return;
+            }
+            // `if TYPE_CHECKING:` bodies never execute; their else branches do.
+            Stmt::If(node) if is_type_checking(&node.test) => {
+                for clause in &node.elif_else_clauses {
+                    if let Some(test) = &clause.test {
+                        self.visit_expr(test);
+                    }
+                    self.visit_body(&clause.body);
+                }
+                return;
+            }
             Stmt::Import(node) => {
                 for alias in &node.names {
                     self.imports.push(Import {
-                        lazy: node.is_lazy,
+                        eager,
+                        deferred: node.is_lazy,
                         kind: ImportKind::Absolute {
                             module: dotted(alias.name.as_str()),
                             names: Vec::new(),
@@ -280,7 +633,8 @@ impl Visitor<'_> for ImportCollector {
                     }
                 };
                 self.imports.push(Import {
-                    lazy: node.is_lazy,
+                    eager,
+                    deferred: node.is_lazy,
                     kind,
                 });
             }
@@ -290,6 +644,12 @@ impl Visitor<'_> for ImportCollector {
     }
 
     fn visit_expr(&mut self, expr: &Expr) {
+        if let Expr::Lambda(_) = expr {
+            self.function_depth += 1;
+            visitor::walk_expr(self, expr);
+            self.function_depth -= 1;
+            return;
+        }
         // importlib.import_module("a.b") / __import__("a.b") with a literal
         // argument are common enough to be worth catching.
         if let Expr::Call(call) = expr {
@@ -303,7 +663,8 @@ impl Visitor<'_> for ImportCollector {
                     let value = lit.value.to_str();
                     if !value.is_empty() && !value.starts_with('.') {
                         self.imports.push(Import {
-                            lazy: false,
+                            eager: self.function_depth == 0,
+                            deferred: false,
                             kind: ImportKind::Absolute {
                                 module: dotted(value),
                                 names: Vec::new(),
@@ -319,125 +680,9 @@ impl Visitor<'_> for ImportCollector {
 
 fn collect_imports(source: &str) -> Result<Vec<Import>, String> {
     let parsed = ruff_python_parser::parse_module(source).map_err(|e| e.to_string())?;
-    let mut collector = ImportCollector {
-        imports: Vec::new(),
-    };
-    for stmt in &parsed.syntax().body {
-        collector.visit_stmt(stmt);
-    }
+    let mut collector = ImportCollector::default();
+    collector.visit_body(&parsed.syntax().body);
     Ok(collector.imports)
-}
-
-/// Resolve one import statement to files inside the top-level package being
-/// analysed. Imports of other packages and of the standard library resolve to
-/// nothing here.
-fn resolve_import(
-    site_packages: &Path,
-    pkg_name: &str,
-    current_file: &Path,
-    import: &ImportKind,
-) -> Vec<PathBuf> {
-    let (module, names) = match import {
-        ImportKind::Absolute { module, names } => {
-            if module.first().map(String::as_str) != Some(pkg_name) && !module.is_empty() {
-                return Vec::new();
-            }
-            if module.is_empty() {
-                // `from  import x` cannot occur with level == 0; ignore.
-                return Vec::new();
-            }
-            (module.clone(), names)
-        }
-        ImportKind::Relative {
-            level,
-            module,
-            names,
-        } => {
-            // Level 1 resolves against the containing package, each further
-            // level pops one more component.
-            let Some(mut base) = containing_package(site_packages, current_file) else {
-                return Vec::new();
-            };
-            for _ in 0..(level - 1) {
-                if base.pop().is_none() {
-                    return Vec::new();
-                }
-            }
-            base.extend(module.iter().cloned());
-            if base.first().map(String::as_str) != Some(pkg_name) {
-                return Vec::new();
-            }
-            (base, names)
-        }
-    };
-
-    let mut results = Vec::new();
-    // Importing a.b.c executes a/__init__.py and a/b/__init__.py too, so
-    // every prefix of the module path belongs in the bundle.
-    for end in 1..=module.len() {
-        if let Some(path) = resolve_module_file(site_packages, &module[..end]) {
-            results.push(path);
-        }
-    }
-    // In `from a.b import x`, x may be a submodule a/b/x.py rather than an
-    // attribute; include it when it resolves to a file.
-    for name in names {
-        let mut candidate = module.clone();
-        candidate.push(name.clone());
-        if let Some(path) = resolve_module_file(site_packages, &candidate) {
-            results.push(path);
-        }
-    }
-    results
-}
-
-/// The dotted path of the package containing a file: pkg/a/b.py and
-/// pkg/a/__init__.py both live in package [pkg, a].
-fn containing_package(site_packages: &Path, file: &Path) -> Option<Vec<String>> {
-    let rel = file.strip_prefix(site_packages).ok()?;
-    let mut parts: Vec<String> = rel
-        .components()
-        .map(|c| c.as_os_str().to_string_lossy().into_owned())
-        .collect();
-    parts.pop()?;
-    Some(parts)
-}
-
-/// Resolve a dotted module path to a concrete file: a package __init__.py,
-/// a plain .py module, or a compiled extension module.
-fn resolve_module_file(site_packages: &Path, parts: &[String]) -> Option<PathBuf> {
-    let mut path = site_packages.to_path_buf();
-    for part in parts {
-        path.push(part);
-    }
-
-    let init = path.join("__init__.py");
-    if init.is_file() {
-        return Some(init);
-    }
-    let py = path.with_extension("py");
-    if py.is_file() {
-        return Some(py);
-    }
-    // Extension modules: <name>.cpython-312-<platform>.so, <name>.abi3.so,
-    // <name>.so, <name>.pyd — match "<name>." prefix in the parent directory.
-    let parent = path.parent()?;
-    let stem = parts.last()?;
-    let entries = fs::read_dir(parent).ok()?;
-    let mut matches: Vec<PathBuf> = entries
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .filter(|p| {
-            let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
-                return false;
-            };
-            name.strip_prefix(stem.as_str())
-                .is_some_and(|rest| rest.starts_with('.'))
-                && (name.ends_with(".so") || name.ends_with(".pyd"))
-        })
-        .collect();
-    matches.sort();
-    matches.into_iter().next()
 }
 
 #[cfg(test)]
@@ -457,9 +702,33 @@ def inner():
     import h
     importlib.import_module("i.j")
     __import__("k")
+
+if TYPE_CHECKING:
+    import never
+else:
+    import otherwise
+
+class C:
+    import in_class_body
 "#;
         let imports = collect_imports(source).unwrap();
-        assert_eq!(imports.len(), 8);
-        assert_eq!(imports.iter().filter(|i| i.lazy).count(), 2);
+        assert_eq!(imports.len(), 10);
+        assert_eq!(imports.iter().filter(|i| i.deferred).count(), 2);
+        assert_eq!(imports.iter().filter(|i| !i.eager).count(), 3);
+    }
+
+    #[test]
+    fn extension_suffix_ranking() {
+        let tag = "cpython-312";
+        assert_eq!(
+            extension_name("_speed.cpython-312-x86_64-linux-gnu.so", tag),
+            Some(("_speed", 0))
+        );
+        assert_eq!(extension_name("_speed.abi3.so", tag), Some(("_speed", 1)));
+        assert_eq!(extension_name("_speed.so", tag), Some(("_speed", 2)));
+        assert_eq!(
+            extension_name("_speed.cpython-311-x86_64-linux-gnu.so", tag),
+            None
+        );
     }
 }

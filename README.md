@@ -2,109 +2,107 @@
 
 ⚠️ This is an LLM generated proof-of-concept and will likely change once it has been tested against some real CVMFS repos ⚠️
 
-Generate [CVMFS file-bundle](https://github.com/cvmfs/cvmfs) spec files by
-statically analysing repository content, so that opening a trigger file on a
-client prefetches everything it will need in parallel instead of paying one
+Generate [CVMFS file-bundle](https://github.com/cvmfs/cvmfs) spec files so
+that opening a trigger file on a client prefetches, in parallel and in the
+background, the files that will be needed next, instead of paying one
 network round trip per file.
 
-The first (and currently only) heuristic targets Python: for every package
-**and subpackage** in a `site-packages` directory, the transitive closure of
-imports within its own subtree is computed from its `__init__.py` and
-written as a `.cvmfsbundle-__init__.py` spec next to it. Importing the
-package on a cold-cache client then warms every module it will read in one
-parallel sweep.
+The first heuristic targets Python environments. It needs a client and
+publisher with CernVM-FS 2.14.2 or later (asynchronous prefetching and the
+suffixed spec name).
 
-Only the first `__init__.py` past a lazy boundary gets a trigger:
+## What a client actually reads
 
-- **Eagerly imported** subpackages are inlined into their parent's bundle —
-  Python always opens the parent first, so a nested trigger would only add
-  a redundant spec fetch to the open path, and none is written.
-- **Lazily loaded** subpackages (the scipy/`lazy_loader` pattern) get their
-  own trigger: `import scipy` touches only scipy's small eager core, while
-  `import scipy.optimize` opens `scipy/optimize/__init__.py` and fires the
-  optimize bundle on demand.
-- **PEP 810 `lazy import` statements** (Python 3.15+) are explicit lazy
-  boundaries: their targets are excluded from the eager bundle, and a
-  lazily-imported *plain module* gets a trigger spec of its own
-  (`.cvmfsbundle-tool.py` next to `tool.py`) — reification opens that file
-  first, so its bundle fires exactly at first use. Note that lazy imports
-  defer execution while bundles remove fetch latency: the two compose, they
-  do not compete.
-- Imports that cross into *another* package's subtree are listed but not
-  inlined — opening that package's `__init__.py` fires its own trigger, so
-  prefetching chains and bundles stay small and non-overlapping.
+Importing `pkg.mod` only `stat()`s `pkg/mod.py` (catalog metadata, no
+download) and opens `pkg/__pycache__/mod.cpython-3XY.pyc`. So bundles list
+the bytecode caches and are triggered by them, and the caches must be valid:
 
-Against scipy 1.16 this yields 26 specs; on `import scipy.optimize` the 11
-fired triggers cover ~97 % of the 319 files the import actually loads, at
-under 10 % over-fetch.
+| cache state | files read on every import |
+|---|---|
+| valid timestamp or unchecked-hash | `.pyc` |
+| stale timestamp (mtime/size changed after compiling), wrong magic | `.pyc` and `.py`, then recompiled in memory: CVMFS is read-only, so this happens on every client, every time |
+| checked-hash (what `py_compile` writes when `SOURCE_DATE_EPOCH` is set) | `.pyc` and `.py` |
+| missing | `.py`, compiled in memory |
+
+`scan` therefore first makes every cache valid. Caches that are already
+valid are left untouched; the rest are compiled with
+[Serc](https://github.com/astral-experiments/serc), Astral's experimental
+CPython bytecode compiler (3.12–3.15), as timestamp caches by default. While
+Serc is experimental every cache to be written is also compiled by the
+environment's own interpreter and compared (header and unmarshalled code
+objects); CPython's output is what gets written.
+
+## Bundles
+
+Every module is parsed once into an import graph resolved along the
+environment's real search path (stdlib, `lib-dynload`, `site-packages`,
+namespace packages included). The bundle for a module lists the files its
+import reads, most urgent first:
+
+- **module-level imports**, followed transitively across packages, since they
+  all execute at import time; `if TYPE_CHECKING:` blocks never execute and are
+  ignored;
+- extension modules and their shared libraries (`DT_NEEDED`, resolved via
+  `RPATH`/`RUNPATH` and the environment's `lib/`, within the repository);
+- then **function-level imports within the trigger's own package**, the
+  likely-soon set;
+- **PEP 810 `lazy import`** targets are excluded: they load at first use,
+  when opening them fires their own trigger.
+
+Every module is a candidate trigger. Python always imports parent packages
+first, so whatever an ancestor's bundle already prefetches is removed from
+its descendants' bundles: eagerly imported submodules end up empty and get no
+spec, while lazily loaded ones (`scipy.optimize`, the
+`from pkg.sub import x` pattern) keep their own. Bundles below `--min-files`
+(default 4) are skipped and those above `--max-files` (default 400) are
+truncated, least urgent last: the client's prefetch queue silently drops
+entries beyond roughly 600 in flight.
+
+Specs are named `.cvmfsbundle-<trigger>.cvmfsbundle`, so tools that scan by
+extension (Lmod for `*.lua`) ignore them. A hand-written spec (of either name
+form) is never overwritten without `--force`; generated specs carry a
+`generated_by` marker, and specs from earlier scans that no longer qualify
+are removed.
 
 ## Usage
 
 ```console
-# Analyse a tree (repository checkout, environment prefix, or a
-# site-packages directory) and write spec files in place:
+# Make caches valid and write specs, in place (inside a publish transaction):
 cvmfs-filebundle-gen scan /cvmfs/example.cern.ch/software/env
 
-# See what would be written first:
-cvmfs-filebundle-gen scan --dry-run <path>
+# See what would happen first, and dump every bundle for inspection:
+cvmfs-filebundle-gen scan --dry-run --report bundles.json <path>
 
-# Remove all specs previously written by this tool:
+# Only make the bytecode caches valid:
+cvmfs-filebundle-gen compile <path>
+
+# One spec from a recorded list of opened files (first-open order), e.g. to
+# prefetch a whole login on the first file only it opens:
+cvmfs-filebundle-gen trace --trigger <env>/bin/activate opened-files.txt
+
+# Remove every spec this tool wrote:
 cvmfs-filebundle-gen clean <path>
 ```
 
-Dependency paths inside a spec are absolute from the repository root. When
-the scanned path is inside `/cvmfs/<repo>` the root is detected
-automatically; otherwise pass `--repo-root` (it defaults to the scanned path).
+Dependency paths are absolute from the repository root, detected from
+`/cvmfs/<repo>` or given with `--repo-root`. Other options:
 
-Other flags:
-
-- `--separator dash|dot` — the default is the `.cvmfsbundle-` form used by
-  the publisher and presented at CHEP 2026; `dot` writes the
-  `.cvmfsbundle.` form that older client code loads.
-- `--force` — overwrite spec files not written by this tool. Without it,
-  hand-written specs are always preserved (generated specs carry a
-  `generated_by` marker and are always safe to regenerate).
-- `--max-files N` — skip packages whose bundle would exceed N files.
-- `--min-files N` (default 4) — skip packages whose bundle would contain
-  fewer than N files. The client fetches the spec file serially before the
-  trigger open completes, so a bundle only pays for itself from roughly
-  three or four files upward; tiny bundles add latency and repository
-  objects for nothing.
-
-## How it works
-
-1. **Discovery** — find `site-packages` directories under the given path.
-2. **Analysis** — parse every reachable module with
-   [ruff](https://github.com/astral-sh/ruff)'s Python parser and collect
-   `import` / `from … import` statements at any nesting depth, plus
-   `importlib.import_module("…")` and `__import__("…")` calls with literal
-   arguments. Imports are resolved against the package itself (including
-   relative imports and compiled extension modules); standard-library and
-   cross-package imports resolve to nothing by design.
-3. **Emission** — write one JSON spec per package in the format understood by
-   the cvmfs client (`cvmfs/file_bundle.h`), skipping bundles below the
-   `--min-files` threshold.
-
-Imports inside function bodies are included even though they execute lazily:
-for prefetching, over-approximation within a package is the right trade-off.
-Against numpy 2.x this yields 98.8 % coverage of the files an actual
-`import numpy` touches, at ~1.8× over-fetch by file count.
+- `--invalidation-mode timestamp|unchecked-hash`: `timestamp` (default)
+  detects a source changed later without recompiling and degrades to a slow
+  but correct import; `unchecked-hash` survives copies that lose mtimes but
+  would then run stale code.
+- `--verify auto|always|never`: compare against the environment's
+  interpreter (`auto`: when `<prefix>/bin/python3.X` exists).
+- `--no-compile`: bundle what clients read today without writing caches.
+- `--no-cross-package`: follow imports only within the trigger's package.
 
 ## Known limitations
 
-- Fully dynamic imports (computed module names, plugin registries) are
-  invisible to static analysis — e.g. PIL's image plugins. A future trace
-  mode (importing the package under `sys.addaudithook` in the target
-  interpreter) will cover these.
-- Data files opened at import time (`certifi`'s PEM bundle, version files)
-  are not detected.
-- Namespace packages have no `__init__.py` to act as trigger and are skipped.
-- The standard library is not yet bundled (planned: a bundle attached to the
-  interpreter binary covering the startup set).
-- Shared-library dependency closures (`DT_NEEDED`) of extension modules are
-  not yet followed — the main source of remaining misses (e.g. scipy's
-  `cython_blas`/`cython_lapack` `.so`s, loaded by other extension modules
-  rather than by Python source).
+- Fully dynamic imports (computed module names, plugin registries) and data
+  files opened at import time are invisible to static analysis; `trace`
+  covers them for a specific workload.
+- Interpreter startup (`encodings`, `.pth` files) is not yet bundled.
+- Optimised (`-O`/`-OO`) caches are not handled.
 
 ## Installation
 
@@ -130,6 +128,5 @@ source checks). GitHub Actions are pinned to commit SHAs; Renovate keeps
 dependencies, lockfiles, and action pins updated with a 7-day cooldown on
 new releases.
 
-Ruff's parser crates are consumed as git dependencies pinned to a release
-tag (they are not published on crates.io); `compact_str`/`get-size2` are
-pinned in `Cargo.lock` to the versions from ruff's own lockfile.
+Serc pins ruff's parser crates to an exact `0.0.x` release; this crate
+pins the same version so both share one AST.

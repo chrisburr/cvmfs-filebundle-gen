@@ -1,5 +1,5 @@
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn write(path: &Path, content: &str) {
@@ -7,16 +7,62 @@ fn write(path: &Path, content: &str) {
     fs::write(path, content).unwrap();
 }
 
+fn run(args: &[&str]) -> std::process::Output {
+    let out = Command::new(env!("CARGO_BIN_EXE_cvmfs-filebundle-gen"))
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{args:?} failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+fn scan(root: &Path, extra: &[&str]) {
+    let mut args = vec!["scan", "--verify", "never"];
+    args.extend_from_slice(extra);
+    let root = root.to_str().unwrap();
+    args.push(root);
+    run(&args);
+}
+
+/// `pkg/mod.py` -> its cache, the file clients actually open.
+fn pyc(py: &Path) -> PathBuf {
+    let stem = py.file_stem().unwrap().to_str().unwrap();
+    py.parent()
+        .unwrap()
+        .join(format!("__pycache__/{stem}.cpython-312.pyc"))
+}
+
+fn spec_for(trigger: &Path) -> PathBuf {
+    let name = trigger.file_name().unwrap().to_str().unwrap();
+    trigger.with_file_name(format!(".cvmfsbundle-{name}.cvmfsbundle"))
+}
+
+fn deps(spec: &Path) -> Vec<String> {
+    let spec: serde_json::Value = serde_json::from_str(&fs::read_to_string(spec).unwrap()).unwrap();
+    assert_eq!(spec["name"], "CVMFS_BUNDLE");
+    spec["dependencies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d.as_str().unwrap().to_string())
+        .collect()
+}
+
 /// Build a synthetic environment:
 ///   env/lib/python3.12/site-packages/
 ///     mypkg/__init__.py       imports .core, mypkg.sub.util, otherpkg, os
-///     mypkg/core.py           imports ._speed (extension), lazy json
+///     mypkg/core.py           imports ._speed (extension), json lazily
 ///     mypkg/_speed.cpython-312-x86_64-linux-gnu.so
 ///     mypkg/sub/__init__.py
 ///     mypkg/sub/util.py
 ///     mypkg/unreferenced.py   must NOT appear in the bundle
-///     otherpkg/__init__.py    separate trigger, chained not inlined
-fn build_tree(root: &Path) -> std::path::PathBuf {
+///     mypkg/lazy/             never imported by mypkg: its own trigger
+///     otherpkg/__init__.py    imports otherpkg.helper
+fn build_tree(root: &Path) -> PathBuf {
     let sp = root.join("env/lib/python3.12/site-packages");
     write(
         &sp.join("mypkg/__init__.py"),
@@ -30,134 +76,102 @@ fn build_tree(root: &Path) -> std::path::PathBuf {
     write(&sp.join("mypkg/sub/__init__.py"), "");
     write(&sp.join("mypkg/sub/util.py"), "");
     write(&sp.join("mypkg/unreferenced.py"), "");
-    // Not imported from mypkg/__init__.py: a lazy subpackage in the style of
-    // scipy.optimize, needing a trigger of its own.
     write(
         &sp.join("mypkg/lazy/__init__.py"),
-        "from . import impl_a, impl_b\n",
+        "from . import impl_a, impl_b, impl_c, impl_d\n",
     );
-    write(&sp.join("mypkg/lazy/impl_a.py"), "");
-    write(&sp.join("mypkg/lazy/impl_b.py"), "");
-    write(&sp.join("otherpkg/__init__.py"), "");
+    for m in ["impl_a", "impl_b", "impl_c", "impl_d"] {
+        write(&sp.join(format!("mypkg/lazy/{m}.py")), "");
+    }
+    write(
+        &sp.join("otherpkg/__init__.py"),
+        "from otherpkg import helper\n",
+    );
+    write(&sp.join("otherpkg/helper.py"), "");
     sp
 }
 
+const BASE: &str = "/env/lib/python3.12/site-packages";
+
 #[test]
-fn scan_writes_expected_specs() {
+fn bundles_list_and_trigger_on_bytecode_caches() {
     let tmp = tempfile::tempdir().unwrap();
     let sp = build_tree(tmp.path());
+    scan(tmp.path(), &[]);
 
-    let status = Command::new(env!("CARGO_BIN_EXE_cvmfs-filebundle-gen"))
-        .args(["scan", tmp.path().to_str().unwrap()])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    // Caches were written for every module, and the trigger is the cache
+    // Python opens, not the source it only stats.
+    assert!(pyc(&sp.join("mypkg/unreferenced.py")).is_file());
+    let trigger = pyc(&sp.join("mypkg/__init__.py"));
+    assert!(!spec_for(&sp.join("mypkg/__init__.py")).exists());
+    let deps = deps(&spec_for(&trigger));
 
-    let spec_path = sp.join("mypkg/.cvmfsbundle-__init__.py");
-    let spec: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&spec_path).unwrap()).unwrap();
-    assert_eq!(spec["name"], "CVMFS_BUNDLE");
-
-    let deps: Vec<String> = spec["dependencies"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|d| d.as_str().unwrap().to_string())
-        .collect();
-    let base = "/env/lib/python3.12/site-packages/mypkg";
-    assert!(deps.contains(&format!("{base}/core.py")));
-    assert!(deps.contains(&format!("{base}/sub/__init__.py")));
-    assert!(deps.contains(&format!("{base}/sub/util.py")));
-    assert!(deps.contains(&format!("{base}/_speed.cpython-312-x86_64-linux-gnu.so")));
-    // Not statically reachable or out of scope:
+    let expect = [
+        "mypkg/__pycache__/core.cpython-312.pyc",
+        "mypkg/sub/__pycache__/__init__.cpython-312.pyc",
+        "mypkg/sub/__pycache__/util.cpython-312.pyc",
+        "mypkg/_speed.cpython-312-x86_64-linux-gnu.so",
+        // Module-level imports are followed across packages.
+        "otherpkg/__pycache__/__init__.cpython-312.pyc",
+        "otherpkg/__pycache__/helper.cpython-312.pyc",
+    ];
+    for e in expect {
+        assert!(
+            deps.contains(&format!("{BASE}/{e}")),
+            "{e} missing: {deps:?}"
+        );
+    }
+    assert!(!deps.iter().any(|d| d.ends_with(".py")), "{deps:?}");
     assert!(!deps.iter().any(|d| d.contains("unreferenced")));
-    assert!(!deps.iter().any(|d| d.contains("otherpkg")));
-    assert!(!deps.iter().any(|d| d.contains("__init__.py")
-        && d.starts_with(base)
-        && d == &format!("{base}/__init__.py")));
-
-    // otherpkg has no package-local imports -> empty bundle -> no spec file.
-    assert!(!sp.join("otherpkg/.cvmfsbundle-__init__.py").exists());
+    assert!(!deps.iter().any(|d| d.contains("/lazy/")));
+    assert!(!deps.contains(&format!(
+        "{BASE}/mypkg/__pycache__/__init__.cpython-312.pyc"
+    )));
 }
 
 #[test]
-fn foreign_specs_are_preserved_and_clean_removes_ours() {
+fn no_cross_package_lists_but_does_not_follow() {
     let tmp = tempfile::tempdir().unwrap();
     let sp = build_tree(tmp.path());
-
-    let handwritten = sp.join("mypkg/.cvmfsbundle-__init__.py");
-    write(
-        &handwritten,
-        r#"{"name": "CVMFS_BUNDLE", "version": "1.0.0", "encoding": "UTF-8", "dependencies": ["/x"]}"#,
-    );
-
-    let out = Command::new(env!("CARGO_BIN_EXE_cvmfs-filebundle-gen"))
-        .args(["scan", tmp.path().to_str().unwrap()])
-        .output()
-        .unwrap();
-    assert!(out.status.success());
-    let spec: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&handwritten).unwrap()).unwrap();
-    assert_eq!(spec["dependencies"].as_array().unwrap().len(), 1);
-
-    // With --force it is replaced, and clean then removes it.
-    let status = Command::new(env!("CARGO_BIN_EXE_cvmfs-filebundle-gen"))
-        .args(["scan", "--force", tmp.path().to_str().unwrap()])
-        .status()
-        .unwrap();
-    assert!(status.success());
-    assert!(fs::read_to_string(&handwritten)
-        .unwrap()
-        .contains("generated_by"));
-
-    let status = Command::new(env!("CARGO_BIN_EXE_cvmfs-filebundle-gen"))
-        .args(["clean", tmp.path().to_str().unwrap()])
-        .status()
-        .unwrap();
-    assert!(status.success());
-    assert!(!handwritten.exists());
+    scan(tmp.path(), &["--no-cross-package"]);
+    let deps = deps(&spec_for(&pyc(&sp.join("mypkg/__init__.py"))));
+    assert!(deps.contains(&format!(
+        "{BASE}/otherpkg/__pycache__/__init__.cpython-312.pyc"
+    )));
+    assert!(!deps.iter().any(|d| d.contains("helper")));
 }
 
 #[test]
-fn eager_subpackages_chain_while_lazy_ones_get_triggers() {
+fn eager_subpackages_get_no_spec_while_lazy_ones_do() {
     let tmp = tempfile::tempdir().unwrap();
     let sp = build_tree(tmp.path());
-
-    let status = Command::new(env!("CARGO_BIN_EXE_cvmfs-filebundle-gen"))
-        .args(["scan", "--min-files", "1", tmp.path().to_str().unwrap()])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    scan(tmp.path(), &["--min-files", "1"]);
 
     // mypkg.sub is eagerly imported by mypkg/__init__.py: its files are in
     // the parent bundle, so a nested trigger would be pure overhead.
-    assert!(!sp.join("mypkg/sub/.cvmfsbundle-__init__.py").exists());
+    assert!(!spec_for(&pyc(&sp.join("mypkg/sub/__init__.py"))).exists());
     // mypkg.lazy is never imported by the parent: it needs its own trigger.
-    let lazy = sp.join("mypkg/lazy/.cvmfsbundle-__init__.py");
-    let spec: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(&lazy).unwrap()).unwrap();
-    let deps: Vec<String> = spec["dependencies"]
-        .as_array()
-        .unwrap()
+    let deps = deps(&spec_for(&pyc(&sp.join("mypkg/lazy/__init__.py"))));
+    assert!(deps
         .iter()
-        .map(|d| d.as_str().unwrap().to_string())
-        .collect();
-    assert!(deps.iter().any(|d| d.ends_with("lazy/impl_a.py")));
-    assert!(deps.iter().any(|d| d.ends_with("lazy/impl_b.py")));
+        .any(|d| d.ends_with("lazy/__pycache__/impl_a.cpython-312.pyc")));
+    // ...without repeating what mypkg's bundle already prefetched.
+    assert!(!deps.iter().any(|d| d.contains("core.cpython")));
 }
 
 #[test]
-fn pep810_lazy_imports_become_triggers_not_deps() {
+fn type_checking_and_pep810_imports_are_excluded() {
     let tmp = tempfile::tempdir().unwrap();
     let sp = tmp.path().join("env/lib/python3.15/site-packages");
     write(
         &sp.join("app/__init__.py"),
-        "from app import core, e1, e2, e3\nlazy import app.heavy\nlazy from app import tool\n",
+        "from typing import TYPE_CHECKING\nfrom app import core, e1, e2, e3\n\
+         lazy import app.heavy\nlazy from app import tool\n\
+         if TYPE_CHECKING:\n    from app import typed\n",
     );
-    for m in ["core", "e1", "e2", "e3"] {
+    for m in ["core", "e1", "e2", "e3", "typed"] {
         write(&sp.join(format!("app/{m}.py")), "");
     }
-    // A lazily-imported subpackage: covered by its own __init__.py trigger.
     write(
         &sp.join("app/heavy/__init__.py"),
         "from . import h1, h2, h3, h4\n",
@@ -165,57 +179,154 @@ fn pep810_lazy_imports_become_triggers_not_deps() {
     for m in ["h1", "h2", "h3", "h4"] {
         write(&sp.join(format!("app/heavy/{m}.py")), "");
     }
-    // A lazily-imported plain module: needs a spec of its own since opening
-    // tool.py is the first fetch reification performs.
+    // A lazily-imported plain module: opening its cache is the first fetch
+    // reification performs, so it gets a spec of its own.
     write(&sp.join("app/tool.py"), "from app import t1, t2, t3, t4\n");
     for m in ["t1", "t2", "t3", "t4"] {
         write(&sp.join(format!("app/{m}.py")), "");
     }
+    scan(tmp.path(), &[]);
 
-    let status = Command::new(env!("CARGO_BIN_EXE_cvmfs-filebundle-gen"))
-        .args(["scan", tmp.path().to_str().unwrap()])
-        .status()
-        .unwrap();
-    assert!(status.success());
+    let cache = |p: &str| {
+        let py = sp.join(p);
+        let stem = py.file_stem().unwrap().to_str().unwrap().to_string();
+        py.parent()
+            .unwrap()
+            .join(format!("__pycache__/{stem}.cpython-315.pyc"))
+    };
+    let app = deps(&spec_for(&cache("app/__init__.py"))).join(" ");
+    assert!(app.contains("e1.cpython-315.pyc"));
+    assert!(!app.contains("heavy"));
+    assert!(!app.contains("tool"));
+    assert!(!app.contains("typed"));
+    assert!(spec_for(&cache("app/heavy/__init__.py")).exists());
+    assert!(deps(&spec_for(&cache("app/tool.py")))
+        .join(" ")
+        .contains("t1.cpython-315.pyc"));
+}
 
-    // The eager bundle must not prefetch either lazy target...
-    let app: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(sp.join("app/.cvmfsbundle-__init__.py")).unwrap())
-            .unwrap();
-    let deps = app["dependencies"].to_string();
-    assert!(!deps.contains("heavy"));
-    assert!(!deps.contains("tool.py"));
-    // ...while both lazy targets get triggers of their own.
-    assert!(sp.join("app/heavy/.cvmfsbundle-__init__.py").exists());
-    let tool: serde_json::Value =
-        serde_json::from_str(&fs::read_to_string(sp.join("app/.cvmfsbundle-tool.py")).unwrap())
-            .unwrap();
-    assert!(tool["dependencies"].to_string().contains("t1.py"));
+#[test]
+fn checked_hash_caches_are_replaced_and_valid_ones_kept() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sp = build_tree(tmp.path());
+    scan(tmp.path(), &[]);
+    let core = pyc(&sp.join("mypkg/core.py"));
+    let sub = pyc(&sp.join("mypkg/sub/util.py"));
+    // Mark one cache checked-hash (flags 3): the client would read the
+    // source on every import.
+    let mut bytes = fs::read(&core).unwrap();
+    bytes[4] = 3;
+    fs::write(&core, &bytes).unwrap();
+    let sub_before = fs::metadata(&sub).unwrap().modified().unwrap();
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    scan(tmp.path(), &[]);
+    assert_eq!(fs::read(&core).unwrap()[4], 0);
+    assert_eq!(fs::metadata(&sub).unwrap().modified().unwrap(), sub_before);
+}
+
+#[test]
+fn foreign_specs_are_preserved_and_clean_removes_ours() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sp = build_tree(tmp.path());
+    let trigger = pyc(&sp.join("mypkg/__init__.py"));
+    let handwritten = spec_for(&trigger);
+    write(
+        &handwritten,
+        r#"{"name": "CVMFS_BUNDLE", "version": "1.0.0", "encoding": "UTF-8", "dependencies": ["/x"]}"#,
+    );
+    scan(tmp.path(), &[]);
+    assert_eq!(deps(&handwritten).len(), 1);
+
+    // With --force it is replaced, and clean then removes it.
+    scan(tmp.path(), &["--force"]);
+    assert!(fs::read_to_string(&handwritten)
+        .unwrap()
+        .contains("generated_by"));
+    run(&["clean", tmp.path().to_str().unwrap()]);
+    assert!(!handwritten.exists());
+}
+
+#[test]
+fn plain_form_spec_blocks_the_suffixed_one() {
+    // Both name forms for one trigger fail the publish.
+    let tmp = tempfile::tempdir().unwrap();
+    let sp = build_tree(tmp.path());
+    let trigger = pyc(&sp.join("mypkg/__init__.py"));
+    let plain = trigger.with_file_name(".cvmfsbundle-__init__.cpython-312.pyc");
+    write(
+        &plain,
+        r#"{"name": "CVMFS_BUNDLE", "version": "1.0.0", "encoding": "UTF-8", "dependencies": ["/x"]}"#,
+    );
+    scan(tmp.path(), &[]);
+    assert!(!spec_for(&trigger).exists());
+    scan(tmp.path(), &["--force"]);
+    assert!(spec_for(&trigger).exists());
+    assert!(!plain.exists());
+}
+
+#[test]
+fn stale_specs_are_removed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sp = build_tree(tmp.path());
+    scan(tmp.path(), &["--min-files", "1"]);
+    let lazy = spec_for(&pyc(&sp.join("mypkg/lazy/__init__.py")));
+    assert!(lazy.exists());
+    // Now mypkg imports mypkg.lazy eagerly: its spec becomes redundant.
+    write(
+        &sp.join("mypkg/__init__.py"),
+        "from . import core, lazy\nimport mypkg.sub.util\nimport otherpkg\n",
+    );
+    scan(tmp.path(), &["--min-files", "1"]);
+    assert!(!lazy.exists());
 }
 
 #[test]
 fn small_bundles_are_skipped() {
-    // mypkg resolves to exactly 4 files, the default --min-files threshold.
     let tmp = tempfile::tempdir().unwrap();
     let sp = build_tree(tmp.path());
-
-    let status = Command::new(env!("CARGO_BIN_EXE_cvmfs-filebundle-gen"))
-        .args(["scan", "--min-files", "5", tmp.path().to_str().unwrap()])
-        .status()
-        .unwrap();
-    assert!(status.success());
-    assert!(!sp.join("mypkg/.cvmfsbundle-__init__.py").exists());
+    scan(tmp.path(), &["--min-files", "7"]);
+    assert!(!spec_for(&pyc(&sp.join("mypkg/__init__.py"))).exists());
 }
 
 #[test]
-fn dot_separator_writes_legacy_client_form() {
+fn trace_writes_one_spec_in_open_order() {
     let tmp = tempfile::tempdir().unwrap();
-    let sp = build_tree(tmp.path());
-
-    let status = Command::new(env!("CARGO_BIN_EXE_cvmfs-filebundle-gen"))
-        .args(["scan", "--separator", "dot", tmp.path().to_str().unwrap()])
-        .status()
-        .unwrap();
-    assert!(status.success());
-    assert!(sp.join("mypkg/.cvmfsbundle.__init__.py").exists());
+    let root = tmp.path();
+    for f in ["before", "trigger.sh", "b", "a", "dir/c"] {
+        write(&root.join(f), "x");
+    }
+    let list = root.join("list.txt");
+    let lines: Vec<String> = [
+        "before",
+        "trigger.sh",
+        "b",
+        "dir",
+        "a",
+        "b",
+        "dir/c",
+        "/etc/hostname",
+    ]
+    .iter()
+    .map(|f| {
+        if f.starts_with('/') {
+            f.to_string()
+        } else {
+            root.join(f).display().to_string()
+        }
+    })
+    .collect();
+    fs::write(&list, lines.join("\n")).unwrap();
+    run(&[
+        "trace",
+        "--trigger",
+        root.join("trigger.sh").to_str().unwrap(),
+        "--repo-root",
+        root.to_str().unwrap(),
+        list.to_str().unwrap(),
+    ]);
+    assert_eq!(
+        deps(&spec_for(&root.join("trigger.sh"))),
+        ["/b", "/a", "/dir/c"]
+    );
 }
