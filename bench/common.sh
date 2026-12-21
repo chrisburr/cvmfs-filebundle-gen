@@ -25,17 +25,33 @@ case $BENCH_CACHE_BASE in
 esac
 system_base=$(cvmfs_config showconfig lhcb.cern.ch 2>/dev/null |
   sed -n 's/^CVMFS_CACHE_BASE=\([^ ]*\).*/\1/p')
+system_base=${system_base//\'/}
 for b in /var/lib/cvmfs /home/cvmfs "$system_base"; do
-  [ -n "$b" ] && [ "$(realpath -m "$BENCH_CACHE_BASE")" = "$(realpath -m "$b")" ] &&
-    die "BENCH_CACHE_BASE=$BENCH_CACHE_BASE is a system cache base"
+  if [ -n "$b" ]; then
+    case $(realpath -m "$BENCH_CACHE_BASE")/ in
+      "$(realpath -m "$b")"/*) die "BENCH_CACHE_BASE=$BENCH_CACHE_BASE is inside a system cache base ($b)" ;;
+    esac
+  fi
 done
+
+BLOCK_BEGIN="# cvmfs-bench begin (teardown.sh removes this block)"
+# Whether the repository's .local currently carries the benchmark's settings
+has_block() { grep -q '^# cvmfs-bench begin' "$LOCAL" 2>/dev/null; }
+
+# The state belongs to one repository: never apply it to another.
+require_state() {
+  [ -e "$STATE/marker" ] || die "no $STATE/marker: client-setup.sh has not run with this config.env"
+  [ "$(cat "$STATE/marker")" = "$REPO" ] ||
+    die "$BENCH_CACHE_BASE was set up for $(cat "$STATE/marker"), not $REPO:" \
+      "run teardown.sh with that REPO in config.env first"
+}
 
 # Whether REPO is mounted, without triggering autofs.
 mounted() { awk -v m="$MNT" '$2 == m && $3 == "fuse" { f = 1 } END { exit !f }' /proc/mounts; }
 
 # The value REPO's running instance uses (not what the files say now).
 effective() {
-  cvmfs_talk -i "$REPO" parameters 2>/dev/null |
+  { cvmfs_talk -i "$REPO" parameters 2>/dev/null || true; } |
     sed -n "s/^$1=\([^ ]*\).*/\1/p" | head -1 | tr -d "'\""
 }
 

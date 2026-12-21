@@ -32,6 +32,8 @@ reloaded = [r for r in rows if r.get("lhcb_revision_changed") == "1"]
 undelayed = [
     r for r in rows
     if int(r["latency_ms"]) > 0 and r.get("delayed_packets", "1") in ("0", "")
+    # A warm login may legitimately send nothing.
+    and (r["scenario"] != "warm" or float(r["requests_settled"]) > 0)
 ]
 groups = defaultdict(list)
 for r in rows:

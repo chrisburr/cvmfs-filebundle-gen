@@ -53,6 +53,8 @@ pub struct Options {
     pub stdlib_module_triggers: bool,
     pub min_files: usize,
     pub max_files: usize,
+    /// Hand-written and trace specs get replaced.
+    pub force: bool,
 }
 
 /// What the interpreter reads, or skips reading, before running any code.
@@ -79,12 +81,15 @@ for module in list(sys.modules.values()):
         print("loaded", path, sep="\t")
 "#;
 
+/// Limit on the rounds of spec planning in [`bundles`].
+const MAX_PASSES: usize = 10;
+
 impl Startup {
     /// Ask `python` (the installation's own interpreter, run isolated as
     /// LbEnv runs it) which modules are frozen and which every startup loads.
     pub fn probe(python: &Path) -> Result<Startup> {
         let out = std::process::Command::new(python)
-            .args(["-I", "-c", STARTUP_PROBE])
+            .args(["-I", "-B", "-c", STARTUP_PROBE])
             .stdin(std::process::Stdio::null())
             .output()
             .with_context(|| format!("running {}", python.display()))?;
@@ -203,8 +208,9 @@ impl Index {
                         insert((dir, name.to_string()), Kind::Namespace, path.to_path_buf());
                     }
                 } else if let Some(stem) = name.strip_suffix(".py") {
-                    // A symlink can't be a trigger (the publisher refuses
-                    // to mark one); the file it points to is indexed itself.
+                    // Symlinks are not indexed: the publisher refuses to
+                    // mark one as a trigger, and the client does not follow
+                    // them when prefetching.
                     if is_identifier(stem) && entry.file_type().is_file() {
                         sources.push(path.to_path_buf());
                         if stem != "__init__" {
@@ -435,7 +441,6 @@ pub fn bundles(
                 && (opts.stdlib_module_triggers || is_package_entry || !in_stdlib)
         })
         .collect();
-    let candidates: HashSet<PathBuf> = triggers.iter().map(|py| trigger_of(py)).collect();
     // Ancestors before descendants, so their emitted bundles are known.
     triggers.sort_by_key(|p| {
         (
@@ -450,64 +455,98 @@ pub fn bundles(
         .map(|t| closure(&graph, t, opts.follow_cross_package))
         .collect();
 
-    let mut summary = Summary {
-        modules: triggers.len(),
-        ..Default::default()
-    };
-    // Files already prefetched (or opened) once a package's __init__ ran:
-    // keyed by the package's __init__.py.
-    let mut covered_by: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
-    let mut out = Vec::new();
-    for (py, sources) in triggers.into_iter().zip(closures) {
-        let trigger = trigger_of(py);
-        let mut covered: HashSet<PathBuf> = HashSet::new();
-        for ancestor in ancestor_inits(&index, py) {
-            match covered_by.get(&ancestor) {
-                Some(set) => covered.extend(set.iter().cloned()),
-                None => covered.extend(files_of(&ancestor)),
-            }
-        }
-        let mut seen = HashSet::new();
-        // Startup modules are only worth listing in startup modules' bundles.
-        let at_startup = startup.loaded.contains(py);
-        // The trigger's own source is read too if its cache is unusable.
-        let files: Vec<PathBuf> = std::iter::once(py)
-            .chain(sources.iter())
-            .filter(|s| {
-                !startup.frozen.contains(*s) && (at_startup || !startup.loaded.contains(*s))
-            })
-            .flat_map(|s| files_of(s))
-            .filter(|f| *f != trigger && !covered.contains(f) && seen.insert(f.clone()))
-            .collect();
-        let emitted = files.len() >= opts.min_files;
-        // The cap counts the specs too: it is what the client queues.
-        let (deps, cut) = spec::with_specs(&files, &candidates, opts.max_files);
-        if cut {
-            summary.truncated += 1;
-        }
-        if py.file_name().is_some_and(|n| n == "__init__.py") {
-            let mut set = covered;
-            set.extend(files_of(py));
-            if emitted {
-                set.extend(deps.iter().cloned());
-            }
-            covered_by.insert(py.clone(), set);
-        }
-        if emitted {
-            out.push(Bundle { trigger, deps });
-        } else {
-            summary.too_small += 1;
-        }
-    }
-    // Drop the specs of candidate triggers that ended up without one.
-    let specs: HashSet<PathBuf> = out
-        .iter()
-        .map(|b| spec::spec_path_for(&b.trigger))
+    // Specs that stay whatever this scan writes.
+    let kept: HashMap<PathBuf, PathBuf> = index
+        .sources
+        .par_iter()
+        .filter_map(|py| {
+            let trigger = trigger_of(py);
+            spec::kept_by_scan(&trigger).map(|spec| (trigger, spec))
+        })
         .collect();
-    for bundle in &mut out {
-        bundle
-            .deps
-            .retain(|d| !spec::is_spec_name(d) || specs.contains(d) || d.is_file());
+    let spec_of = |planned: &HashSet<PathBuf>, dep: &Path| -> Option<PathBuf> {
+        match kept.get(dep) {
+            Some(spec) if !(opts.force && planned.contains(dep)) => Some(spec.clone()),
+            _ => planned.contains(dep).then(|| spec::spec_path_for(dep)),
+        }
+    };
+
+    // Which triggers get a spec depends on what their ancestors' bundles
+    // cover, hence on where --max-files cuts those, hence on which specs are
+    // listed in them. Repeat until the set of triggers settles.
+    let pass = |planned: &HashSet<PathBuf>| -> (Vec<Bundle>, Summary) {
+        let mut summary = Summary {
+            modules: triggers.len(),
+            ..Default::default()
+        };
+        // Files already prefetched (or opened) once a package's __init__
+        // ran: keyed by the package's __init__.py.
+        let mut covered_by: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
+        let mut out = Vec::new();
+        for (&py, sources) in triggers.iter().zip(&closures) {
+            let trigger = trigger_of(py);
+            let mut covered: HashSet<PathBuf> = HashSet::new();
+            for ancestor in ancestor_inits(&index, py) {
+                match covered_by.get(&ancestor) {
+                    Some(set) => covered.extend(set.iter().cloned()),
+                    None => covered.extend(files_of(&ancestor)),
+                }
+            }
+            let mut seen = HashSet::new();
+            // Startup modules are only worth listing in startup modules'
+            // bundles.
+            let at_startup = startup.loaded.contains(py);
+            // The trigger's own source is read too if its cache is unusable.
+            let files: Vec<PathBuf> = std::iter::once(py)
+                .chain(sources.iter())
+                .filter(|s| {
+                    !startup.frozen.contains(*s) && (at_startup || !startup.loaded.contains(*s))
+                })
+                .flat_map(|s| files_of(s))
+                .filter(|f| *f != trigger && !covered.contains(f) && seen.insert(f.clone()))
+                .collect();
+            let emitted = files.len() >= opts.min_files;
+            // The cap counts the specs too: it is what the client queues.
+            let (deps, cut) = spec::with_specs(&files, |dep| spec_of(planned, dep), opts.max_files);
+            if py.file_name().is_some_and(|n| n == "__init__.py") {
+                let mut set = covered;
+                set.extend(files_of(py));
+                if emitted {
+                    set.extend(deps.iter().cloned());
+                }
+                covered_by.insert(py.clone(), set);
+            }
+            if emitted {
+                summary.truncated += usize::from(cut);
+                out.push(Bundle { trigger, deps });
+            } else {
+                summary.too_small += 1;
+            }
+        }
+        (out, summary)
+    };
+    let mut planned: HashSet<PathBuf> = HashSet::new();
+    let mut result = pass(&planned);
+    for _ in 0..MAX_PASSES {
+        let emitted: HashSet<PathBuf> = result.0.iter().map(|b| b.trigger.clone()).collect();
+        if emitted == planned {
+            break;
+        }
+        planned = emitted;
+        result = pass(&planned);
+    }
+    let (mut out, summary) = result;
+    // Should it not have settled: never list a spec that won't exist.
+    let emitted: HashSet<PathBuf> = out.iter().map(|b| b.trigger.clone()).collect();
+    let unwritten: HashSet<PathBuf> = planned
+        .difference(&emitted)
+        .filter(|t| !kept.contains_key(*t))
+        .map(|t| spec::spec_path_for(t))
+        .collect();
+    if !unwritten.is_empty() {
+        for bundle in &mut out {
+            bundle.deps.retain(|d| !unwritten.contains(d));
+        }
     }
     out.sort_by(|a, b| a.trigger.cmp(&b.trigger));
     (out, summary)

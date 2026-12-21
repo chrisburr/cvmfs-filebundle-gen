@@ -63,7 +63,7 @@ def main():
         conf = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.env")
         for line in open(conf):
             if line.startswith("REPO="):
-                repo = line.split("=", 1)[1].strip()
+                repo = line.split("=", 1)[1].split("#")[0].strip().strip("'\"")
     prefix = f"/cvmfs/{repo}/"
 
     groups = defaultdict(list)

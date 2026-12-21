@@ -49,7 +49,7 @@ variant() {
   # also fires in subshells). A failed publish is left open to inspect;
   # `cvmfs_server abort -f REPO` discards it.
   trap '[ "$BASH_SUBSHELL" -eq 0 ] && cvmfs_server abort -f "$REPO"' ERR
-  trap 'cvmfs_server abort -f "$REPO"; exit 130' INT TERM
+  trap 'cvmfs_server abort -f "$REPO"; exit 130' INT TERM HUP
   copy "$v"
   case $v in
     A) ;;
@@ -61,7 +61,7 @@ variant() {
   case $v in
     D|E) trace_spec "$v" "$trace" 2>&1 | tee "$LOGS/$v-trace.log" ;;
   esac
-  trap - ERR INT TERM
+  trap - ERR INT TERM HUP
   cvmfs_server publish -m "lbenv-bench variant $v from $SRC" "$REPO"
 }
 

@@ -45,11 +45,17 @@ the LbEnv environment published in a test repository.
   wipes `BENCH_CACHE_BASE/REPO` between logins only after checking that
   the running instance uses that base with an unshared cache;
   `client-setup.sh` refuses a non-empty directory it did not create, and
-  every script refuses production repositories and system cache bases.
+  every script refuses a path inside a system cache base.
+- Only a repository that contains `BENCH_DIR`, i.e. the published variants,
+  is ever set up. The setup is tied to that `REPO` and `BENCH_CACHE_BASE`:
+  run `teardown.sh` before changing either in `config.env`.
 - The test repository's mount: unmounted between logins, never by force.
   A busy mount stops the run.
 - With latency on: a prio qdisc on the interface towards the proxies (only
-  replacing a default root qdisc) that delays packets to the repository's
+  replacing the kernel's own default qdiscs) that delays packets to the repository's
   proxy and stratum 1 addresses and ports. Other repositories using the same
   proxy are delayed too. `run.sh` turns it off on exit or Ctrl-C, and a
-  systemd timer turns it off after `BENCH_LATENCY_MAX` regardless.
+  systemd timer turns it off after `BENCH_LATENCY_MAX` regardless. Check
+  the timer once before relying on it:
+  `BENCH_LATENCY_MAX=10s` in `config.env`, `./latency.sh on 10`, wait a
+  minute or two (systemd may fire late), `./latency.sh show` prints nothing.

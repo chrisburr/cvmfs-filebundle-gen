@@ -53,8 +53,9 @@ targets() {
   for hp in $hostports; do
     host=${hp%%:*}
     port=${hp#"$host"}; port=${port#:}
+    getent ahosts "$host" >/dev/null || echo "warning: $host does not resolve, not delayed" >&2
     [ -n "$port" ] || port=80
-    for a in $(getent ahosts "$host" | awk '{print $1}' | sort -u); do
+    for a in $({ getent ahosts "$host" || true; } | awk '{print $1}' | sort -u); do
       echo "$a $port"
     done
   done
@@ -76,6 +77,11 @@ case ${1:-} in
       mq | fq_codel | fq | pfifo_fast | noqueue) ;;
       *) echo "$dev has a custom root qdisc ($root); not replacing it" >&2; exit 1 ;;
     esac
+    # The kernel's own qdiscs have handle 0:. Any other handle was set up by
+    # someone, and its settings would be lost.
+    if tc qdisc show dev "$dev" | awk '$2 != "ingress" && $2 != "clsact" && $3 != "0:" { f = 1 } END { exit !f }'; then
+      echo "$dev has manually configured qdiscs; not replacing them" >&2; exit 1
+    fi
     echo "$dev" > "$STATE_FILE"
     trap 'off' ERR
     # Band 4 is only reachable through the filters below.
@@ -93,8 +99,10 @@ case ${1:-} in
     trap - ERR
     if command -v systemd-run >/dev/null; then
       systemctl reset-failed "$UNIT.timer" "$UNIT.service" 2>/dev/null || true
+      # Through bash: SELinux does not let systemd execute a script in a home
+      # directory itself.
       systemd-run --quiet --unit="$UNIT" --on-active="${BENCH_LATENCY_MAX:-12h}" \
-        "$here/latency.sh" off ||
+        /bin/bash "$here/latency.sh" off ||
         echo "warning: no off timer armed; run latency.sh off yourself" >&2
     fi
     echo "+${delay} ms on $dev to $(printf '%s\n' "$list" | wc -l) proxy/stratum 1 address:port pairs"

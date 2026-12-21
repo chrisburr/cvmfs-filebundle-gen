@@ -434,13 +434,221 @@ fn frozen_and_startup_modules_are_left_out() {
 }
 
 #[test]
-fn max_files_counts_spec_entries() {
+fn max_files_counts_written_specs_only() {
+    // Ten plain modules without specs of their own fill a cap of ten...
+    let tmp = tempfile::tempdir().unwrap();
+    let lib = tmp.path().join("env/lib/python3.12/site-packages");
+    let names: Vec<String> = (0..10).map(|i| format!("m{i}")).collect();
+    for m in &names {
+        write(&lib.join(format!("{m}.py")), "");
+    }
+    write(
+        &lib.join("app.py"),
+        &format!("import {}\n", names.join(", ")),
+    );
+    scan(tmp.path(), &["--max-files", "10"]);
+    assert_eq!(deps(&spec_for(&pyc(&lib.join("app.py")))).len(), 10);
+
+    // ...while one that does have a spec takes two entries.
+    write(&lib.join("m0.py"), "import x1, x2, x3, x4\n");
+    for m in ["x1", "x2", "x3", "x4"] {
+        write(&lib.join(format!("{m}.py")), "");
+    }
+    scan(tmp.path(), &["--max-files", "10"]);
+    let app = deps(&spec_for(&pyc(&lib.join("app.py"))));
+    assert_eq!(app.len(), 10);
+    assert!(app[1].ends_with(".cvmfsbundle-m0.cpython-312.pyc.cvmfsbundle"));
+}
+
+/// Every file under `root` with its content.
+fn snapshot(root: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+    let mut out = std::collections::BTreeMap::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for e in fs::read_dir(dir).unwrap() {
+            let p = e.unwrap().path();
+            if p.is_dir() {
+                stack.push(p);
+            } else {
+                let content = fs::read(&p).unwrap();
+                out.insert(p, content);
+            }
+        }
+    }
+    out
+}
+
+/// An interpreter whose startup probe leaves a file behind unless run with
+/// -B, and whose py_compile worker appends CPYTHON to Serc's output.
+#[cfg(unix)]
+fn worker_python(prefix: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let python = prefix.join("bin/python3.12");
+    write(
+        &python,
+        r#"#!/bin/sh
+case " $* " in *" -B "*) ;; *) touch "$0.wrote-bytecode" ;; esac
+case " $* " in *" -S "*) ;; *) exit 0 ;; esac
+tab=$(printf '\t')
+tr '\000' '\t' | while IFS="$tab" read -r src out serc; do
+  { cat "$serc"; printf CPYTHON; } > "$out"
+  echo differs
+done
+"#,
+    );
+    fs::set_permissions(&python, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn dry_run_changes_nothing() {
     let tmp = tempfile::tempdir().unwrap();
     build_tree(tmp.path());
-    scan(tmp.path(), &["--min-files", "1", "--max-files", "3"]);
+    worker_python(&tmp.path().join("env"));
+    let before = snapshot(tmp.path());
+    let root = tmp.path().to_str().unwrap();
+    run(&["scan", "--dry-run", root]);
+    run(&["compile", "--dry-run", root]);
+    assert!(snapshot(tmp.path()) == before);
+}
+
+#[cfg(unix)]
+#[test]
+fn verified_caches_are_cpythons() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sp = build_tree(tmp.path());
+    worker_python(&tmp.path().join("env"));
+    let root = tmp.path().to_str().unwrap();
+    run(&["compile", "--verify", "always", root]);
+    let core = fs::read(pyc(&sp.join("mypkg/core.py"))).unwrap();
+    assert!(core.ends_with(b"CPYTHON"));
+}
+
+#[test]
+fn stale_caches_are_rewritten_in_the_requested_mode() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sp = build_tree(tmp.path());
+    let root = tmp.path().to_str().unwrap();
+    let core = sp.join("mypkg/core.py");
+    run(&["compile", "--verify", "never", root]);
+    let old = fs::read(pyc(&core)).unwrap();
+    assert_eq!(old[4], 0);
+    write(
+        &core,
+        "changed = 'longer than before, so the size differs too'\n",
+    );
+    run(&["compile", "--verify", "never", root]);
+    assert_ne!(fs::read(pyc(&core)).unwrap(), old);
+
+    let mode = ["--invalidation-mode", "unchecked-hash"];
+    run(&["compile", "--verify", "never", mode[0], mode[1], root]);
+    assert_eq!(fs::read(pyc(&core)).unwrap()[4], 1);
+}
+
+#[test]
+fn function_level_imports_come_after_eager_ones() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sp = tmp.path().join("env/lib/python3.12/site-packages");
+    write(
+        &sp.join("p/__init__.py"),
+        "def f():\n    from p import late\n\nfrom p import now\n",
+    );
+    write(&sp.join("p/late.py"), "");
+    write(&sp.join("p/now.py"), "");
+    scan(tmp.path(), &["--min-files", "1"]);
+    let deps = deps(&spec_for(&pyc(&sp.join("p/__init__.py"))));
+    let at = |m: &str| {
+        deps.iter()
+            .position(|d| d.contains(&format!("/{m}.")))
+            .unwrap()
+    };
+    assert!(at("now") < at("late"));
+}
+
+#[test]
+fn rescans_keep_trace_specs_and_never_list_removed_ones() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sp = build_tree(tmp.path());
+    let root = tmp.path().to_str().unwrap();
+    scan(tmp.path(), &["--min-files", "1"]);
+    let traced = pyc(&sp.join("mypkg/core.py"));
+    let list = tmp.path().join("list.txt");
+    write(&list, sp.join("otherpkg/helper.py").to_str().unwrap());
+    let trigger = traced.to_str().unwrap();
+    run(&[
+        "trace",
+        "--trigger",
+        trigger,
+        "--repo-root",
+        root,
+        list.to_str().unwrap(),
+    ]);
+    let before = fs::read(spec_for(&traced)).unwrap();
+
+    // otherpkg's spec no longer qualifies and is removed by this scan.
+    assert!(spec_for(&pyc(&sp.join("otherpkg/__init__.py"))).exists());
+    scan(tmp.path(), &["--min-files", "4"]);
+    assert!(!spec_for(&pyc(&sp.join("otherpkg/__init__.py"))).exists());
+    assert_eq!(fs::read(spec_for(&traced)).unwrap(), before);
+    let mut listed_trace_spec = false;
     for spec in walkdir_specs(tmp.path()) {
-        assert!(deps(&spec).len() <= 3, "{}", spec.display());
+        for d in deps(&spec) {
+            assert!(tmp.path().join(&d[1..]).is_file(), "{d} does not exist");
+            listed_trace_spec |= d.contains(".cvmfsbundle-core.");
+        }
     }
+    assert!(listed_trace_spec);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_modules_are_no_triggers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sp = build_tree(tmp.path());
+    std::os::unix::fs::symlink(sp.join("mypkg/__init__.py"), sp.join("link.py")).unwrap();
+    scan(tmp.path(), &["--min-files", "1"]);
+    assert!(!walkdir_specs(tmp.path())
+        .iter()
+        .any(|s| s.to_str().unwrap().contains("bundle-link.")));
+}
+
+fn fails(args: &[&str]) {
+    let out = Command::new(env!("CARGO_BIN_EXE_cvmfs-filebundle-gen"))
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "{args:?} should fail");
+}
+
+#[test]
+fn unusable_input_fails_without_writing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sp = build_tree(tmp.path());
+    let trigger = sp.join("mypkg/core.py");
+    let list = tmp.path().join("list.txt");
+    write(&list, "/etc/hostname\n/nonexistent\n");
+    let before = snapshot(tmp.path());
+    let root = tmp.path().to_str().unwrap();
+    let trigger = trigger.to_str().unwrap();
+    // Nothing to prefetch.
+    fails(&[
+        "trace",
+        "--trigger",
+        trigger,
+        "--repo-root",
+        root,
+        list.to_str().unwrap(),
+    ]);
+    // The stdlib of this site-packages is outside the detected root.
+    write(&sp.join("../os.py"), "");
+    let before = {
+        let mut b = before;
+        b.insert(sp.join("../os.py").canonicalize().unwrap(), Vec::new());
+        b
+    };
+    fails(&["scan", "--verify", "never", sp.to_str().unwrap()]);
+    fails(&["clean", "/nonexistent"]);
+    assert!(snapshot(tmp.path()) == before);
 }
 
 fn walkdir_specs(root: &Path) -> Vec<PathBuf> {

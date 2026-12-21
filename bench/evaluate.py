@@ -67,10 +67,13 @@ def main():
     queued = set()
     fired = []
     covered = 0
+    uncovered = []
     spec_hits = 0
     for rel in opened:
         if rel in queued:
             covered += 1
+        else:
+            uncovered.append(rel)
         if rel in bundles:
             fired.append(rel)
             spec_hits += spec_of(rel) in queued
@@ -101,7 +104,7 @@ def main():
         for k, v in result.items():
             print(f"{k:20} {v}")
         print("fired:", *fired[:15], sep="\n  ")
-        print("uncovered:", *[r for r in opened if r not in queued][:40], sep="\n  ")
+        print("uncovered:", *uncovered[:40], sep="\n  ")
 
 
 if __name__ == "__main__":

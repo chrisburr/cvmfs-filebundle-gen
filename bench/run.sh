@@ -54,7 +54,7 @@ done
 user=${BENCH_USER:?set BENCH_USER in config.env}
 bench=$MNT/${BENCH_DIR:?}
 
-[ -e "$STATE/marker" ] || die "run client-setup.sh first"
+require_state
 cvmfs_config probe "$REPO" >/dev/null
 check_instance
 debuglog=$(effective CVMFS_DEBUGLOG)
@@ -70,11 +70,12 @@ done
 home=$(mktemp -d /tmp/cvmfs-bench-home.XXXXXX)
 chown "$user" "$home"
 cleanup() {
+  trap '' INT TERM HUP # a second Ctrl-C must not leave latency on
   "$here/latency.sh" off >/dev/null || echo "latency.sh off failed: run it by hand" >&2
   rm -rf -- "$home"
 }
 trap cleanup EXIT
-trap 'exit 130' INT TERM
+trap 'exit 130' INT TERM HUP
 
 remount() {
   unmount
@@ -154,6 +155,7 @@ if [ "$prime" = 1 ]; then
     echo "priming the proxy with variant $v" >&2
     remount
     login "$bench/$v/linux-64" >/dev/null 2>&1 || true
+    sleep "$settle" # unmounting discards prefetches still queued
   done
 fi
 

@@ -25,7 +25,7 @@ the bytecode caches and are triggered by them, and the caches must be valid:
 | missing | `.py`, compiled in memory |
 
 `scan` therefore first makes every cache valid. Caches that are already
-valid are left untouched; the rest are compiled with
+valid in the requested `--invalidation-mode` are left untouched; the rest are compiled with
 [Serc](https://github.com/astral-experiments/serc), Astral's experimental
 CPython bytecode compiler (3.12–3.15), as timestamp caches by default. While
 Serc is experimental every cache to be written is also compiled by the
@@ -75,7 +75,7 @@ burst of triggers whose files were themselves prefetched clears quickly.
 
 Specs are named `.cvmfsbundle-<trigger>.cvmfsbundle`, so tools that scan by
 extension (Lmod for `*.lua`) ignore them. A hand-written spec (of either name
-form) is never overwritten without `--force`; generated specs carry a
+form) or one from `trace` is never overwritten by a scan without `--force`; generated specs carry a
 `generated_by` marker, and specs from earlier scans that no longer qualify
 are removed.
 
