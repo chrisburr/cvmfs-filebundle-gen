@@ -12,10 +12,25 @@ printf 'cvmfs client %s\n' "$version"
 if [ "$(printf '%s\n2.14.2\n' "$version" | sort -V | head -1)" != 2.14.2 ]; then
   die "need cvmfs >= 2.14.2 for asynchronous bundle prefetching and suffixed spec names"
 fi
-for cmd in strace tc python3 runuser pgrep; do
+for cmd in strace tc python3 runuser pgrep getfattr; do
   command -v "$cmd" >/dev/null || die "missing: $cmd"
 done
+case ${BENCH_PREFETCH:=on} in on | off) ;; *) die "BENCH_PREFETCH must be on or off" ;; esac
 modprobe sch_netem
+
+# One squid for every login: the hosts behind a proxy alias cache separately,
+# and the client picks one at random on each mount.
+proxy=${BENCH_PROXY:-}
+if [ -z "$proxy" ]; then
+  hostport=$(cvmfs_config showconfig "$REPO" | grep '^CVMFS_HTTP_PROXY=' |
+    grep -oE "https?://[^;|/\"' ]+" | head -1 | sed -E 's|^https?://||' || true)
+  if [ -n "$hostport" ]; then
+    [[ $hostport == *:* ]] || hostport=$hostport:80
+    ip=$(getent ahostsv4 "${hostport%%:*}" | awk 'NR == 1 {print $1}' || true)
+    proxy=http://${ip:?cannot resolve ${hostport%%:*}}:${hostport##*:}
+  fi
+fi
+[ -n "$proxy" ] || die "no proxy configured for $REPO: set BENCH_PROXY=http://IP:PORT"
 
 # teardown.sh removes BENCH_CACHE_BASE whole: never adopt a directory that
 # holds something else.
@@ -54,7 +69,9 @@ fi
   if [ -e "$STATE/local.orig" ]; then cat "$STATE/local.orig"; fi
   echo # the original may lack a final newline
   echo "$BLOCK_BEGIN"
-  echo "CVMFS_PREFETCH_FILEBUNDLES=on"
+  echo "CVMFS_PREFETCH_FILEBUNDLES=$BENCH_PREFETCH"
+  echo "CVMFS_HTTP_PROXY='$proxy'"
+  echo "CVMFS_FALLBACK_PROXY="
   echo "CVMFS_SHARED_CACHE=no"
   echo "CVMFS_CACHE_BASE=$BENCH_CACHE_BASE"
   echo "CVMFS_QUOTA_LIMIT=${BENCH_QUOTA_MB:-10000}"

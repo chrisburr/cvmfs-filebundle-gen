@@ -62,7 +62,8 @@ check_instance() {
   base=$(effective CVMFS_CACHE_BASE)
   shared=$(effective CVMFS_SHARED_CACHE)
   prefetch=$(effective CVMFS_PREFETCH_FILEBUNDLES)
-  [ "$base" = "$BENCH_CACHE_BASE" ] && [ "$shared" = no ] && [ "$prefetch" = on ] ||
+  [ "$base" = "$BENCH_CACHE_BASE" ] && [ "$shared" = no ] &&
+    [ "$prefetch" = "${BENCH_PREFETCH:-on}" ] ||
     die "$REPO runs with CVMFS_CACHE_BASE=$base CVMFS_SHARED_CACHE=$shared" \
       "CVMFS_PREFETCH_FILEBUNDLES=$prefetch; run client-setup.sh (and check nothing holds $MNT open)"
 }

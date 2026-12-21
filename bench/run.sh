@@ -4,7 +4,10 @@
 # temporary HOME; teardown.sh undoes the rest of the setup.
 #
 #   run.sh [-n ITERATIONS] [-l "LATENCIES_MS"] [-v "VARIANTS"] [-s "SCENARIOS"]
-#          [-w SETTLE_SECONDS] [-o OUT.csv] [-t STRACE_DIR] [-P]
+#          [-w SETTLE_SECONDS] [-o OUT.csv] [-t STRACE_DIR] [-W WORKLOAD] [-P]
+#
+# Workloads: login (default), or lb-run: the login, then
+# `lb-run --list DaVinci`, which the trace behind D and E never saw.
 #
 # Scenarios, each starting from a freshly mounted repository:
 #   cold     empty cache: catalogs and data are fetched (a new LbEnv release,
@@ -13,7 +16,8 @@
 #            find(1): catalogs are loaded (and the kernel's dentry cache is
 #            warm), only file contents are fetched
 #   warm     the variant's files all cached: a login straight after another
-#            one (the floor)
+#            one, the usual case. Fetches nothing, so it is measured at
+#            the first latency only.
 # Latency 0 is the nominal case on this host; others add that many ms to
 # every round trip to the proxies/stratum 1 (latency.sh).
 #
@@ -34,11 +38,12 @@ iterations=10
 latencies="0 10 50 100"
 variants="A B C D E F"
 scenarios="cold warmcat warm"
-settle=10
+settle=15 # at most; ends once downloads stop
 out=$here/results-$(hostname -s)-$(date +%Y%m%d-%H%M).csv
 strace_dir=""
 prime=1
-while getopts n:l:v:s:w:o:t:P opt; do
+workload=login
+while getopts n:l:v:s:w:o:t:W:P opt; do
   case $opt in
     n) iterations=$OPTARG ;;
     l) latencies=$OPTARG ;;
@@ -47,10 +52,16 @@ while getopts n:l:v:s:w:o:t:P opt; do
     w) settle=$OPTARG ;;
     o) out=$OPTARG ;;
     t) strace_dir=$OPTARG; mkdir -p "$strace_dir" ;;
+    W) workload=$OPTARG ;;
     P) prime=0 ;;
     *) exit 2 ;;
   esac
 done
+case $workload in
+  login) script="command -v lb-run >/dev/null" ;;
+  lb-run) script="lb-run --list DaVinci" ;;
+  *) die "unknown workload $workload (login or lb-run)" ;;
+esac
 user=${BENCH_USER:?set BENCH_USER in config.env}
 bench=$MNT/${BENCH_DIR:?}
 
@@ -59,12 +70,26 @@ cvmfs_config probe "$REPO" >/dev/null
 check_instance
 debuglog=$(effective CVMFS_DEBUGLOG)
 
+check_trigger() {
+  [ "$(getfattr --only-values -n user.bundle_trigger "$1" 2>/dev/null || true)" = 1 ] ||
+    die "$1 is not marked as a bundle trigger: was it published with cvmfs-server >= 2.14.2?"
+}
+
 present=""
 for v in $variants; do
   if [ -f "$bench/$v/linux-64/bin/activate" ]; then present="$present $v"
-  else echo "variant $v not published, skipping" >&2; fi
+  else die "variant $v is not under $bench: not published, or not replicated here yet (-v selects variants)"; fi
+  # A server that ignores the specs publishes them without marking triggers:
+  # C to F would then silently equal B.
+  case $v in
+    D | E) check_trigger "$bench/$v"/linux-64/bin/activate ;;
+  esac
+  case $v in
+    C | E | F) check_trigger "$bench/$v"/linux-64/lib/python3.*/site-packages/LbEnv/__pycache__/__init__.cpython-3??.pyc ;;
+  esac
 done
-[ -n "$present" ] || die "no variant published under $bench"
+prefetch=$(effective CVMFS_PREFETCH_FILEBUNDLES)
+pool=$(effective CVMFS_BUNDLE_POOL_SIZE)
 
 # A HOME of its own: nothing from the user's dotfiles or AFS token state.
 home=$(mktemp -d /tmp/cvmfs-bench-home.XXXXXX)
@@ -93,6 +118,20 @@ counters() {
     END { print r + 0, b + 0, d + 0 }'
 }
 
+# Wait until the background prefetches are done: no download for 3 s, or
+# $settle seconds at most.
+wait_settled() {
+  local last now quiet=0 i
+  last=$(counters)
+  for ((i = 0; i < settle; i++)); do
+    sleep 1
+    now=$(counters)
+    if [ "$now" = "$last" ]; then quiet=$((quiet + 1)); else quiet=0; fi
+    if [ "$quiet" -ge 3 ]; then break; fi
+    last=$now
+  done
+}
+
 lhcb_revision() { cvmfs_talk -i lhcb.cern.ch revision 2>/dev/null || echo NA; }
 
 login() {  # env [strace output]
@@ -100,7 +139,7 @@ login() {  # env [strace output]
   if [ -n "${2:-}" ]; then wrap=(strace -f -qq -tt -T -e "trace=open,openat,execve" -o "$2"); fi
   "${wrap[@]}" runuser -u "$user" -- env -i HOME="$home" PATH=/usr/bin:/bin \
     OVERRIDE_LBENVROOT="$1" bash --noprofile --norc -c \
-    '. /cvmfs/lhcb.cern.ch/lib/LbEnv-stable.sh; command -v lb-run >/dev/null'
+    ". /cvmfs/lhcb.cern.ch/lib/LbEnv-stable.sh; $script"
 }
 
 measure() {  # latency scenario variant iteration
@@ -115,7 +154,7 @@ measure() {  # latency scenario variant iteration
   login "$env" "$trace_file" >/dev/null 2>&1 || ok=0
   t1=$(date +%s.%N)
   after=$(counters)
-  if [ "$2" != warm ]; then sleep "$settle"; fi
+  if [ "$2" != warm ]; then wait_settled; fi
   settled=$(counters)
   pkts1=$("$here/latency.sh" packets)
   rev1=$(lhcb_revision)
@@ -127,22 +166,24 @@ measure() {  # latency scenario variant iteration
       -v t0="$t0" -v t1="$t1" -v ok="$ok" -v traced="$([ -n "$trace_file" ] && echo 1 || echo 0)" \
       -v debug="$([ -n "$debuglog" ] && echo 1 || echo 0)" -v dropped="$dropped" \
       -v dropped_triggers="$dropped_triggers" -v pkts=$((pkts1 - pkts0)) \
+      -v prefetch="$prefetch" -v pool="${pool:-8}" -v workload="$workload" \
       -v revchanged="$([ "$rev0" = "$rev1" ] && echo 0 || echo 1)" \
       -v b="$before" -v a="$after" -v s="$settled" 'BEGIN {
     split(b, B, " "); split(a, A, " "); split(s, S, " ")
-    printf "%s,%s,%s,%s,%s,%.3f,%s,%d,%d,%d,%d,%d,%d,%s,%s,%s,%s,%s,%s\n", host, lat, sc,
+    printf "%s,%s,%s,%s,%s,%.3f,%s,%d,%d,%d,%d,%d,%d,%s,%s,%s,%s,%s,%s,%s,%s,%s\n", host, lat, sc,
       var, it, t1 - t0, ok, A[1]-B[1], A[2]-B[2], A[3]-B[3], S[1]-B[1], S[2]-B[2], S[3]-B[3],
-      traced, debug, dropped, dropped_triggers, pkts, revchanged }' |
+      traced, debug, dropped, dropped_triggers, pkts, revchanged, prefetch, pool, workload }' |
     tee -a "$out"
 }
 
 echo "host,latency_ms,scenario,variant,iteration,seconds,ok,requests,bytes,downloads,\
 requests_settled,bytes_settled,downloads_settled,traced,debuglog,dropped,dropped_triggers,\
-delayed_packets,lhcb_revision_changed" > "$out"
+delayed_packets,lhcb_revision_changed,prefetch,pool,workload" > "$out"
 {
   cvmfs_config showconfig "$REPO"
   echo "# effective"
   cvmfs_talk -i "$REPO" parameters
+  echo "# $REPO revision $(cvmfs_talk -i "$REPO" revision)"
 } > "${out%.csv}.config"
 
 # Warm lhcb.cern.ch (LbEnv-stable.sh, host_os_conda, siteroot files): it is
@@ -155,10 +196,11 @@ if [ "$prime" = 1 ]; then
     echo "priming the proxy with variant $v" >&2
     remount
     login "$bench/$v/linux-64" >/dev/null 2>&1 || true
-    sleep "$settle" # unmounting discards prefetches still queued
+    wait_settled # unmounting discards prefetches still queued
   done
 fi
 
+first_latency=${latencies%% *}
 for lat in $latencies; do
   if [ "$lat" -gt 0 ]; then "$here/latency.sh" on "$lat"; else "$here/latency.sh" off; fi
   for i in $(seq 1 "$iterations"); do
@@ -172,6 +214,7 @@ for lat in $latencies; do
             find "$bench/$v" >/dev/null
             measure "$lat" warmcat "$v" "$i" ;;
           warm)
+            [ "$lat" = "$first_latency" ] || continue
             # After whichever ran last for this variant; on its own, warm up first.
             login "$bench/$v/linux-64" >/dev/null 2>&1 || true
             measure "$lat" warm "$v" "$i" ;;
