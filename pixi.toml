@@ -2,6 +2,7 @@
 name = "cvmfs-filebundle-gen"
 channels = ["conda-forge"]
 platforms = ["osx-arm64", "linux-64", "linux-aarch64"]
+requires-pixi = ">=0.68.0"
 
 [dependencies]
 rust = ">=1.96"
