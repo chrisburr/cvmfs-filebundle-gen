@@ -36,7 +36,7 @@ source "$here/common.sh"
 
 iterations=10
 latencies="0 10 50 100"
-variants="A B C D E F"
+variants="A B C D E F G"
 scenarios="cold warmcat warm"
 settle=15 # at most; ends once downloads stop
 out=$here/results-$(hostname -s)-$(date +%Y%m%d-%H%M).csv
@@ -85,7 +85,10 @@ for v in $variants; do
     D | E) check_trigger "$bench/$v"/linux-64/bin/activate ;;
   esac
   case $v in
-    C | E | F) check_trigger "$bench/$v"/linux-64/lib/python3.*/site-packages/LbEnv/__pycache__/__init__.cpython-3??.pyc ;;
+    C | E | F | G) check_trigger "$bench/$v"/linux-64/lib/python3.*/site-packages/LbEnv/__pycache__/__init__.cpython-3??.pyc ;;
+  esac
+  case $v in
+    G) check_trigger "$bench/$v"/linux-64/bin/python3.?? ;;
   esac
 done
 prefetch=$(effective CVMFS_PREFETCH_FILEBUNDLES)

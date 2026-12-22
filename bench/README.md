@@ -12,6 +12,7 @@ the LbEnv environment published in a test repository.
 | D | B + one trace spec on `bin/activate` (`trace`) |
 | E | C + D's trace spec |
 | F | B + static specs, `--stdlib-triggers packages` |
+| G | F + a spec on the interpreter for what every Python startup reads, and split catalogs: everything the tool does without a trace |
 
 Keep this directory on a local disk on every machine: root, and the timer
 that turns latency off, cannot read it from AFS.
@@ -20,7 +21,7 @@ that turns latency off, cannot read it from AFS.
    `cp config.env.example config.env` and edit. `TOOL` matters on the
    stratum 0 only (build it with `pixi run cargo build --release`),
    `BENCH_USER` on the client only.
-2. Stratum 0: `./publish-variants.sh base` (A, B, C, F; or name some). Each
+2. Stratum 0: `./publish-variants.sh base` (A, B, C, F, G; or name some). Each
    copy needs about 4 GB of scratch space. A failure while copying or
    generating aborts the transaction; a failed publish is left open to
    inspect (`cvmfs_server abort -f REPO` discards it).

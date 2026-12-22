@@ -2,7 +2,7 @@
 # Publish the benchmark variants of LbEnv into the test repository.
 # Run on the test repository's stratum 0 (with lhcb.cern.ch mounted).
 #
-#   publish-variants.sh base [VARIANT...]          # default A B C F
+#   publish-variants.sh base [VARIANT...]          # default A B C F G
 #   publish-variants.sh traced TRACE [VARIANT...]  # default D E
 #                                       (TRACE from record-trace.sh on B)
 #   publish-variants.sh clean                      # remove BENCH_DIR again
@@ -14,6 +14,8 @@
 #   E  C + the trace spec of D
 #   F  B + static specs without plain stdlib-module triggers
 #      (scan --stdlib-triggers packages)
+#   G  F + a spec on the interpreter for what every startup reads, and split
+#      catalogs: everything the tool does without a trace
 set -Eeuo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=/dev/null
@@ -55,9 +57,12 @@ variant() {
   case $v in
     A) ;;
     B|D) "$TOOL" compile "$dst" 2>&1 | tee "$LOGS/$v-compile.log" ;;
-    C|E) "$TOOL" scan --report "$LOGS/$v-report.json" "$dst" 2>&1 | tee "$LOGS/$v-scan.log" ;;
-    F) "$TOOL" scan --stdlib-triggers packages --report "$LOGS/$v-report.json" "$dst" 2>&1 |
-         tee "$LOGS/$v-scan.log" ;;
+    C|E) "$TOOL" scan --no-startup-bundle --report "$LOGS/$v-report.json" "$dst" 2>&1 | tee "$LOGS/$v-scan.log" ;;
+    F) "$TOOL" scan --stdlib-triggers packages --no-startup-bundle \
+         --report "$LOGS/$v-report.json" "$dst" 2>&1 | tee "$LOGS/$v-scan.log" ;;
+    G) "$TOOL" scan --stdlib-triggers packages --report "$LOGS/$v-report.json" "$dst" 2>&1 |
+         tee "$LOGS/$v-scan.log"
+       "$TOOL" catalogs "$dst" 2>&1 | tee "$LOGS/$v-catalogs.log" ;;
   esac
   case $v in
     D|E) trace_spec "$v" "$trace" 2>&1 | tee "$LOGS/$v-trace.log" ;;
@@ -71,6 +76,9 @@ preflight() {
   local version
   [ -x "$TOOL" ] || { echo "TOOL=$TOOL is not an executable" >&2; exit 1; }
   "$TOOL" --version
+  # The version number alone does not tell a build from before G.
+  "$TOOL" catalogs --help >/dev/null 2>&1 ||
+    { echo "$TOOL is out of date: rebuild it" >&2; exit 1; }
   command -v rsync >/dev/null || { echo "missing: rsync" >&2; exit 1; }
   [ -f "$SRC/bin/activate" ] || { echo "$SRC/bin/activate not found" >&2; exit 1; }
   # An older server publishes specs as plain files that trigger nothing.
@@ -92,8 +100,8 @@ cmd=${1:-}
 [ $# -gt 0 ] && shift
 case $cmd in
   base)
-    [ $# -gt 0 ] || set -- A B C F
-    for v in "$@"; do case $v in A | B | C | F) ;; *) usage ;; esac; done
+    [ $# -gt 0 ] || set -- A B C F G
+    for v in "$@"; do case $v in A | B | C | F | G) ;; *) usage ;; esac; done
     preflight
     for v in "$@"; do variant "$v"; done ;;
   traced)
