@@ -21,6 +21,10 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Do everything: make bytecode caches valid, write bundle specs, then
+    /// split the catalogs. Run it on a finished environment, before publishing
+    #[command(visible_alias = "optimise")]
+    Optimize(OptimizeArgs),
     /// Make bytecode caches valid, then write a bundle spec for every module
     /// whose import would read enough files to be worth one
     Scan(ScanArgs),
@@ -87,7 +91,7 @@ struct ScanArgs {
     /// package __init__/__main__ triggers. Plain stdlib modules (typing, re,
     /// shutil) are nearly always prefetched by an earlier bundle, so their
     /// specs mostly add spec loads to the client's single dispatcher thread
-    #[arg(long, value_enum, default_value_t = StdlibTriggers::All)]
+    #[arg(long, value_enum, default_value_t = StdlibTriggers::Packages)]
     stdlib_triggers: StdlibTriggers,
     /// Do not write a spec on the interpreter (bin/python3.X) for the files
     /// every Python startup reads
@@ -99,6 +103,17 @@ struct ScanArgs {
 }
 
 #[derive(Args)]
+struct OptimizeArgs {
+    #[command(flatten)]
+    scan: ScanArgs,
+    /// As for `catalogs`
+    #[arg(long, default_value_t = MIN_ENTRIES)]
+    min_entries: usize,
+}
+
+const MIN_ENTRIES: usize = 500;
+
+#[derive(Args)]
 struct CatalogsArgs {
     /// Directory holding the environments: a repository checkout or an
     /// environment prefix
@@ -106,7 +121,7 @@ struct CatalogsArgs {
     /// Give a package (or other child of lib, lib/python3.X, share) a
     /// catalog of its own from this many files and directories on; other
     /// top-level directories from a fifth of it
-    #[arg(long, default_value_t = 500)]
+    #[arg(long, default_value_t = MIN_ENTRIES)]
     min_entries: usize,
     #[arg(long)]
     repo_root: Option<PathBuf>,
@@ -147,6 +162,7 @@ enum Verify {
 
 fn main() -> Result<()> {
     match Cli::parse().cmd {
+        Command::Optimize(args) => optimize(&args),
         Command::Scan(args) => scan(&args),
         Command::Compile(args) => compile_only(&args),
         Command::Trace(args) => trace(&args),
@@ -449,6 +465,17 @@ fn trace(args: &TraceArgs) -> Result<()> {
         ),
     }
     Ok(())
+}
+
+fn optimize(args: &OptimizeArgs) -> Result<()> {
+    scan(&args.scan)?;
+    // Last: the caches and specs just written count as catalog entries.
+    split_catalogs(&CatalogsArgs {
+        path: args.scan.compile.path.clone(),
+        min_entries: args.min_entries,
+        repo_root: args.scan.repo_root.clone(),
+        dry_run: args.scan.compile.dry_run,
+    })
 }
 
 fn split_catalogs(args: &CatalogsArgs) -> Result<()> {

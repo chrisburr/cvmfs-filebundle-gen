@@ -106,7 +106,11 @@ Nearly empty catalogs above the environment are reported. Run it last, since
 ## Usage
 
 ```console
-# Make caches valid and write specs, in place (inside a publish transaction):
+# Everything at once, in place, on a finished environment (inside a publish
+# transaction): valid caches, specs, then split catalogs
+cvmfs-filebundle-gen optimize /cvmfs/example.cern.ch/software/env
+
+# Only make caches valid and write specs:
 cvmfs-filebundle-gen scan /cvmfs/example.cern.ch/software/env
 
 # See what would happen first, and dump every bundle for inspection:
@@ -137,9 +141,16 @@ Dependency paths are absolute from the repository root, detected from
   interpreter (`auto`: when `<prefix>/bin/python3.X` exists).
 - `--no-compile`: bundle what clients read today without writing caches.
 - `--no-cross-package`: follow imports only within the trigger's package.
-- `--stdlib-triggers all|packages`: `packages` writes no specs for plain
-  standard-library modules (`typing`, `re`, `shutil`), which an earlier
+- `--stdlib-triggers packages|all`: `packages` (default) writes no specs for
+  plain standard-library modules (`typing`, `re`, `shutil`), which an earlier
   bundle has nearly always prefetched already.
+
+`optimize` takes the options of `scan` and `catalogs`. With `--dry-run` its
+catalog counts leave out the files it would have written first.
+
+`bench/estimate.py` estimates what a command costs at a given latency, before
+and after optimising, from one `strace` of it: see
+[bench/README.md](bench/README.md#estimating-without-a-benchmark).
 
 ## Known limitations
 

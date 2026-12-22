@@ -364,9 +364,9 @@ fn stdlib_triggers_packages_skips_plain_stdlib_modules() {
     write(&lib.join("site-packages/sitemod.py"), "import a, b, c, d\n");
     let cache = |p: &str| pyc(&lib.join(p));
 
-    scan(tmp.path(), &[]);
+    scan(tmp.path(), &["--stdlib-triggers", "all"]);
     assert!(spec_for(&cache("plainmod.py")).is_file());
-    scan(tmp.path(), &["--stdlib-triggers", "packages"]);
+    scan(tmp.path(), &[]);
     assert!(!spec_for(&cache("plainmod.py")).exists());
     assert!(spec_for(&cache("stdpkg/__init__.py")).is_file());
     assert!(spec_for(&cache("site-packages/sitemod.py")).is_file());
@@ -414,7 +414,10 @@ fn frozen_and_startup_modules_are_left_out() {
             format!("loaded\t{}", lib.join("aliases.py").display()),
         ],
     );
-    scan(tmp.path(), &["--min-files", "1"]);
+    scan(
+        tmp.path(),
+        &["--min-files", "1", "--stdlib-triggers", "all"],
+    );
 
     assert!(
         !spec_for(&pyc(&lib.join("os.py"))).exists(),
@@ -439,7 +442,16 @@ fn frozen_and_startup_modules_are_left_out() {
     assert!(!spec_for(&pyc(&lib.join("enc.py"))).exists());
 
     // Without that bundle, a startup module's own lists what it loads.
-    scan(tmp.path(), &["--min-files", "1", "--no-startup-bundle"]);
+    scan(
+        tmp.path(),
+        &[
+            "--min-files",
+            "1",
+            "--stdlib-triggers",
+            "all",
+            "--no-startup-bundle",
+        ],
+    );
     assert!(!python.exists());
     let enc = deps(&spec_for(&pyc(&lib.join("enc.py"))));
     assert!(enc.iter().any(|d| d.ends_with("/aliases.cpython-312.pyc")));
@@ -698,6 +710,29 @@ fn markers(root: &Path) -> Vec<String> {
         .collect();
     found.sort();
     found
+}
+
+#[test]
+fn optimize_does_what_scan_and_catalogs_do() {
+    let tmp = tempfile::tempdir().unwrap();
+    let sp = build_tree(tmp.path());
+    fill(&sp.join("big"), 60);
+    let root = tmp.path().to_str().unwrap();
+    let args = ["--min-entries", "50", root];
+    let before = snapshot(tmp.path());
+    run(&[&["optimize", "--dry-run"], &args[..]].concat());
+    assert!(snapshot(tmp.path()) == before);
+
+    run(&[&["optimize"], &args[..]].concat());
+    assert!(pyc(&sp.join("mypkg/core.py")).is_file());
+    assert!(spec_for(&pyc(&sp.join("mypkg/__init__.py"))).is_file());
+    assert!(markers(tmp.path()).contains(&"env/lib/python3.12/site-packages/big".to_string()));
+
+    let optimized = snapshot(tmp.path());
+    run(&["scan", root]);
+    run(&[&["catalogs"], &args[..]].concat());
+    run(&[&["optimize"], &args[..]].concat());
+    assert!(snapshot(tmp.path()) == optimized);
 }
 
 fn fill(dir: &Path, files: usize) {

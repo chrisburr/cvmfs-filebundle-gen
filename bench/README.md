@@ -8,11 +8,11 @@ the LbEnv environment published in a test repository.
 |---|---|
 | A | copy as deployed today |
 | B | caches made valid (`compile`) |
-| C | B + static bundle specs (`scan`) |
+| C | B + static bundle specs (`scan --stdlib-triggers all`) |
 | D | B + one trace spec on `bin/activate` (`trace`) |
 | E | C + D's trace spec |
 | F | B + static specs, `--stdlib-triggers packages` |
-| G | F + a spec on the interpreter for what every Python startup reads, and split catalogs: everything the tool does without a trace |
+| G | F + a spec on the interpreter for what every Python startup reads, and split catalogs: everything the tool does without a trace (`optimize`) |
 
 Keep this directory on a local disk on every machine: root, and the timer
 that turns latency off, cannot read it from AFS.
@@ -52,6 +52,37 @@ Further runs:
 - `evaluate.py` replays a trace against a `scan --report` file or spec for
   static coverage numbers (rewrite the trace's `/B/` paths to the variant's
   first).
+
+## Estimating without a benchmark
+
+`estimate.py` replays an `strace` of one command against a simulation of the
+2.14.2 client: catalogs loading one after the other, a single dispatcher
+thread, the fetcher pool, the bounded queues, one download thread and TCP
+connections that start slowly. It reads specs and catalog markers from the
+environment's directory, so it needs neither root nor a published copy:
+
+```console
+strace -f -ttt -T -s 0 -e trace=%file -o login.strace COMMAND
+./estimate.py login.strace --env ENV --as OPTIMISED_COPY --warm 0.32
+```
+
+Run the command once before recording, so that it is recorded with warm
+caches. `--warm` is its time without strace on the machine to estimate for; it
+matters most at low latency. One trace serves every copy of the environment,
+`--pool` size and latency. If the trace has stale bytecode caches and the copy
+valid ones, sources and the time spent compiling them are left out.
+
+Its three constants were fitted to the measured logins of A, B and D with 8
+fetcher threads. From a trace of A alone it then gives all 58 measured cases
+(A to G, cold and `warmcat`, 0 to 100 ms, 8 and 32 threads) within 6% on
+average and 27% at worst, and `lb-run`, from a trace of B, within 8% on
+average. The worst cases are trace specs (D, E) at +10 ms, which it makes too
+slow. So do not read anything into differences below about 10%.
+
+Known gaps: only half of a large file's chunks are assumed to be read; every
+file is assumed to be in the proxy's cache; time on other repositories counts
+as computing; processes running in parallel are replayed one after the other.
+The constants come from one client and proxy at CERN.
 
 ## What the client side touches
 
