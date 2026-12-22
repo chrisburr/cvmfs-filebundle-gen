@@ -20,11 +20,15 @@
 //! empty and get no spec, lazily loaded ones (scipy.optimize, LbEnv.Bootstrap)
 //! keep their own.
 //!
-//! What the interpreter does before any import is left out: frozen modules
-//! (os, site, codecs, ...) are never read from disk, and modules loaded at
-//! every startup (encodings, .pth hooks) are already fetched by the time any
-//! other trigger fires. Both are found by running the installation's own
+//! Frozen modules (os, site, codecs, ...) are never read from disk and are
+//! left out. What every startup reads (shared libraries, .pth files,
+//! encodings, modules imported by .pth hooks) goes into one bundle on the
+//! interpreter itself and into no other: it is fetched by the time any other
+//! trigger fires. Both sets are found by running the installation's own
 //! interpreter ([`Startup::probe`]).
+//!
+//! Environments reach tens of thousands of modules with closures of
+//! thousands each, so planning works on integer ids, not paths.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -53,6 +57,8 @@ pub struct Options {
     pub stdlib_module_triggers: bool,
     pub min_files: usize,
     pub max_files: usize,
+    /// Write a bundle on the interpreter for what every startup reads.
+    pub startup_bundle: bool,
     /// Hand-written and trace specs get replaced.
     pub force: bool,
 }
@@ -62,8 +68,8 @@ pub struct Options {
 pub struct Startup {
     /// Sources of frozen modules: compiled into the interpreter, never read.
     pub frozen: HashSet<PathBuf>,
-    /// Sources and extensions of the modules every startup loads.
-    pub loaded: HashSet<PathBuf>,
+    /// Sources and extensions of the modules every startup loads, in order.
+    pub loaded: Vec<PathBuf>,
 }
 
 const STARTUP_PROBE: &str = r#"
@@ -108,10 +114,11 @@ impl Startup {
             let Ok(path) = Path::new(path).canonicalize() else {
                 continue;
             };
-            match kind {
-                "frozen" => startup.frozen.insert(path),
-                _ => startup.loaded.insert(path),
-            };
+            if kind == "frozen" {
+                startup.frozen.insert(path);
+            } else if !startup.loaded.contains(&path) {
+                startup.loaded.push(path);
+            }
         }
         // A frozen module is never read, whether or not startup imports it.
         startup.loaded.retain(|p| !startup.frozen.contains(p));
@@ -299,44 +306,98 @@ impl Index {
     }
 }
 
-struct Edge {
+/// An import found in a source file. PEP 810 `lazy import` is left out.
+struct FoundImport {
     target: PathBuf,
     /// Executed at import time (module level, including class bodies).
     eager: bool,
-    /// PEP 810 `lazy import`.
-    deferred: bool,
 }
 
+/// Position in [`Graph::nodes`].
+type Node = u32;
+
+/// The import graph. Nodes (sources, extension modules, shared libraries)
+/// are sorted by path, so a directory's contents are a contiguous range.
 struct Graph {
-    edges: HashMap<PathBuf, Vec<Edge>>,
-    libraries: HashMap<PathBuf, Vec<PathBuf>>,
+    nodes: Vec<PathBuf>,
+    /// Imports of each node, with whether they run at import time.
+    edges: Vec<Vec<(Node, bool)>>,
+    /// Shared libraries an extension module pulls in.
+    libraries: Vec<Vec<Node>>,
 }
 
 impl Graph {
     fn build(index: &Index, layout: &Layout, repo_root: &Path) -> Graph {
-        let edges: HashMap<PathBuf, Vec<Edge>> = index
+        let imports: Vec<(&PathBuf, Vec<FoundImport>)> = index
             .sources
             .par_iter()
-            .map(|file| (file.clone(), file_edges(index, file)))
+            .map(|file| (file, file_edges(index, file)))
             .collect();
-        let extensions: HashSet<&PathBuf> = edges
-            .values()
-            .flatten()
+        let extensions: HashSet<&PathBuf> = imports
+            .iter()
+            .flat_map(|(_, edges)| edges)
             .map(|e| &e.target)
             .filter(|t| t.extension().is_some_and(|x| x == "so"))
             .collect();
-        let libraries = extensions
+        let closures: Vec<(&PathBuf, Vec<PathBuf>)> = extensions
             .into_par_iter()
             .map(|so| {
                 let libs = elf::needed_closure(so, layout.libdir.as_deref(), repo_root);
-                (so.clone(), libs)
+                (so, libs)
             })
             .collect();
-        Graph { edges, libraries }
+
+        let mut nodes: Vec<PathBuf> = index
+            .sources
+            .iter()
+            .chain(imports.iter().flat_map(|(_, e)| e).map(|e| &e.target))
+            .chain(closures.iter().flat_map(|(_, libs)| libs))
+            .cloned()
+            .collect();
+        nodes.par_sort();
+        nodes.dedup();
+        let ids: HashMap<&Path, Node> = nodes
+            .iter()
+            .enumerate()
+            .map(|(i, p)| (p.as_path(), i as Node))
+            .collect();
+        let mut edges = vec![Vec::new(); nodes.len()];
+        for (file, found) in &imports {
+            let mut seen = HashSet::new();
+            edges[ids[file.as_path()] as usize] = found
+                .iter()
+                .map(|e| (ids[e.target.as_path()], e.eager))
+                .filter(|e| seen.insert(*e))
+                .collect();
+        }
+        let mut libraries = vec![Vec::new(); nodes.len()];
+        for (so, libs) in &closures {
+            libraries[ids[so.as_path()] as usize] = libs.iter().map(|l| ids[l.as_path()]).collect();
+        }
+        drop(ids);
+        Graph {
+            nodes,
+            edges,
+            libraries,
+        }
+    }
+
+    fn find(&self, path: &Path) -> Option<Node> {
+        self.nodes
+            .binary_search_by(|p| p.as_path().cmp(path))
+            .ok()
+            .map(|i| i as Node)
+    }
+
+    /// The nodes under directory `dir`.
+    fn under(&self, dir: &Path) -> std::ops::Range<Node> {
+        let start = self.nodes.partition_point(|p| p.as_path() < dir);
+        let len = self.nodes[start..].partition_point(|p| p.starts_with(dir));
+        start as Node..(start + len) as Node
     }
 }
 
-fn file_edges(index: &Index, file: &Path) -> Vec<Edge> {
+fn file_edges(index: &Index, file: &Path) -> Vec<FoundImport> {
     let Ok(source) = std::fs::read_to_string(file) else {
         return Vec::new();
     };
@@ -345,7 +406,7 @@ fn file_edges(index: &Index, file: &Path) -> Vec<Edge> {
         return Vec::new();
     };
     let mut edges = Vec::new();
-    for import in imports {
+    for import in imports.into_iter().filter(|i| !i.deferred) {
         let (module, names) = match import.kind {
             ImportKind::Absolute { module, names } => (module, names),
             ImportKind::Relative {
@@ -385,14 +446,115 @@ fn file_edges(index: &Index, file: &Path) -> Vec<Edge> {
             }
         }
         for target in targets {
-            edges.push(Edge {
+            edges.push(FoundImport {
                 target,
                 eager: import.eager,
-                deferred: import.deferred,
             });
         }
     }
     edges
+}
+
+/// Position in [`Files::paths`].
+type FileId = u32;
+
+/// Every file a bundle may list or be triggered by.
+#[derive(Default)]
+struct Files {
+    paths: Vec<PathBuf>,
+    ids: HashMap<PathBuf, FileId>,
+}
+
+impl Files {
+    fn id(&mut self, path: PathBuf) -> FileId {
+        *self.ids.entry(path).or_insert_with_key(|path| {
+            self.paths.push(path.clone());
+            (self.paths.len() - 1) as FileId
+        })
+    }
+}
+
+/// A set of [`FileId`]s.
+#[derive(Clone)]
+struct FileSet(Vec<u64>);
+
+impl FileSet {
+    fn new(files: &Files) -> FileSet {
+        FileSet(vec![0; files.paths.len().div_ceil(64)])
+    }
+    fn contains(&self, f: FileId) -> bool {
+        self.0[f as usize / 64] & (1 << (f % 64)) != 0
+    }
+    /// Whether `f` was new.
+    fn insert(&mut self, f: FileId) -> bool {
+        let new = !self.contains(f);
+        self.0[f as usize / 64] |= 1 << (f % 64);
+        new
+    }
+    fn union(&mut self, other: &FileSet) {
+        for (a, b) in self.0.iter_mut().zip(&other.0) {
+            *a |= b;
+        }
+    }
+}
+
+/// One entry of a planned bundle: a file, or the spec triggered by it.
+#[derive(Clone, Copy)]
+enum Entry {
+    File(FileId),
+    SpecOf(FileId),
+}
+
+struct Planned {
+    trigger: FileId,
+    entries: Vec<Entry>,
+}
+
+/// `files` with each file's own spec right after it, cut to `limit` entries;
+/// the flag says whether anything was cut (see [`spec::with_specs`]).
+fn entries_of(
+    files: &[FileId],
+    has_spec: impl Fn(FileId) -> bool,
+    limit: usize,
+) -> (Vec<Entry>, bool) {
+    let mut out = Vec::with_capacity(files.len().min(limit));
+    for &file in files {
+        let spec = has_spec(file).then_some(Entry::SpecOf(file));
+        for entry in std::iter::once(Entry::File(file)).chain(spec) {
+            if out.len() >= limit {
+                return (out, true);
+            }
+            out.push(entry);
+        }
+    }
+    (out, false)
+}
+
+/// The interpreter and what it reads at every startup, in order.
+fn startup_files(
+    layout: &Layout,
+    repo_root: &Path,
+    startup: &Startup,
+    files_of: impl Fn(&Path) -> Vec<PathBuf>,
+) -> Option<(PathBuf, Vec<PathBuf>)> {
+    // A virtual environment's interpreter is a symlink to somebody else's.
+    let python = layout.python.as_ref()?.canonicalize().ok()?;
+    let prefix = layout.libdir.as_ref()?.parent()?.canonicalize().ok()?;
+    if startup.loaded.is_empty() || !python.starts_with(prefix) {
+        return None;
+    }
+    let mut files = elf::needed_closure(&python, layout.libdir.as_deref(), repo_root);
+    let mut hooks: Vec<PathBuf> = std::fs::read_dir(&layout.site_packages)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.extension().is_some_and(|x| x == "pth") && p.is_file() && !p.is_symlink())
+        .collect();
+    hooks.sort();
+    files.extend(hooks);
+    files.extend(startup.loaded.iter().flat_map(|py| files_of(py)));
+    files.retain(|f| f.starts_with(repo_root));
+    Some((python, files))
 }
 
 /// Build bundles for every module in a layout. `states` says which files a
@@ -407,7 +569,7 @@ pub fn bundles(
     let index = Index::build(layout);
     let graph = Graph::build(&index, layout, repo_root);
     let target = &layout.target;
-    let files_of = |py: &Path| -> Vec<PathBuf> {
+    let paths_of = |py: &Path| -> Vec<PathBuf> {
         if py.extension().is_some_and(|x| x == "py") {
             let state = states.get(py).copied().unwrap_or(CacheState::Missing);
             state.files(py, &target.pyc_path(py))
@@ -415,12 +577,49 @@ pub fn bundles(
             vec![py.to_path_buf()]
         }
     };
-    let trigger_of = |py: &Path| -> PathBuf {
+    let trigger_path = |py: &Path| -> PathBuf {
         let state = states.get(py).copied().unwrap_or(CacheState::Missing);
         state.trigger(py, &target.pyc_path(py))
     };
 
-    let mut triggers: Vec<&PathBuf> = index
+    // Everything needed below, by node.
+    let mut files = Files::default();
+    let files_of: Vec<Vec<FileId>> = graph
+        .nodes
+        .iter()
+        .map(|p| paths_of(p).into_iter().map(|f| files.id(f)).collect())
+        .collect();
+    let trigger_of: Vec<FileId> = graph
+        .nodes
+        .iter()
+        .map(|p| files.id(trigger_path(p)))
+        .collect();
+    let node_set = |paths: &mut dyn Iterator<Item = &PathBuf>| -> Vec<bool> {
+        let mut set = vec![false; graph.nodes.len()];
+        for node in paths.filter_map(|p| graph.find(p)) {
+            set[node as usize] = true;
+        }
+        set
+    };
+    let frozen = node_set(&mut startup.frozen.iter());
+    let at_startup = node_set(&mut startup.loaded.iter());
+    let interpreter = opts
+        .startup_bundle
+        .then(|| startup_files(layout, repo_root, startup, paths_of))
+        .flatten()
+        .map(|(python, reads)| {
+            let mut seen = HashSet::new();
+            let reads: Vec<FileId> = reads
+                .into_iter()
+                .map(|f| files.id(f))
+                .filter(|f| seen.insert(*f))
+                .collect();
+            (files.id(python), reads)
+        })
+        .filter(|(_, reads)| reads.len() >= opts.min_files);
+    let files = files;
+
+    let mut triggers: Vec<Node> = index
         .sources
         .iter()
         .filter(|py| {
@@ -440,114 +639,160 @@ pub fn bundles(
                 })
                 && (opts.stdlib_module_triggers || is_package_entry || !in_stdlib)
         })
+        .filter_map(|py| graph.find(py))
         .collect();
     // Ancestors before descendants, so their emitted bundles are known.
-    triggers.sort_by_key(|p| {
+    triggers.sort_by_cached_key(|n| {
+        let p = &graph.nodes[*n as usize];
         (
             p.components().count(),
             p.file_name() != Some("__init__.py".as_ref()),
-            (*p).clone(),
+            *n,
         )
     });
-
-    let closures: Vec<Vec<PathBuf>> = triggers
+    let ancestors: Vec<Vec<Node>> = triggers
         .par_iter()
-        .map(|t| closure(&graph, t, opts.follow_cross_package))
+        .map(|n| {
+            ancestor_inits(&index, &graph.nodes[*n as usize])
+                .iter()
+                .filter_map(|init| graph.find(init))
+                .collect()
+        })
+        .collect();
+
+    let closures: Vec<Vec<Node>> = triggers
+        .par_iter()
+        .map_init(
+            || vec![0u8; graph.nodes.len()],
+            |visited, t| closure(&graph, *t, opts.follow_cross_package, visited),
+        )
         .collect();
 
     // Specs that stay whatever this scan writes.
-    let kept: HashMap<PathBuf, PathBuf> = index
-        .sources
+    let mut kept_candidates = trigger_of.clone();
+    kept_candidates.extend(interpreter.iter().map(|(python, _)| *python));
+    let kept: HashMap<FileId, PathBuf> = kept_candidates
         .par_iter()
-        .filter_map(|py| {
-            let trigger = trigger_of(py);
-            spec::kept_by_scan(&trigger).map(|spec| (trigger, spec))
-        })
+        .filter_map(|f| Some((*f, spec::kept_by_scan(&files.paths[*f as usize])?)))
         .collect();
-    let spec_of = |planned: &HashSet<PathBuf>, dep: &Path| -> Option<PathBuf> {
-        match kept.get(dep) {
-            Some(spec) if !(opts.force && planned.contains(dep)) => Some(spec.clone()),
-            _ => planned.contains(dep).then(|| spec::spec_path_for(dep)),
-        }
-    };
 
     // Which triggers get a spec depends on what their ancestors' bundles
     // cover, hence on where --max-files cuts those, hence on which specs are
     // listed in them. Repeat until the set of triggers settles.
-    let pass = |planned: &HashSet<PathBuf>| -> (Vec<Bundle>, Summary) {
+    let pass = |planned: &HashSet<FileId>| -> (Vec<Planned>, Summary) {
         let mut summary = Summary {
             modules: triggers.len(),
             ..Default::default()
         };
-        // Files already prefetched (or opened) once a package's __init__
-        // ran: keyed by the package's __init__.py.
-        let mut covered_by: HashMap<PathBuf, HashSet<PathBuf>> = HashMap::new();
+        let has_spec = |f: FileId| kept.contains_key(&f) || planned.contains(&f);
         let mut out = Vec::new();
-        for (&py, sources) in triggers.iter().zip(&closures) {
-            let trigger = trigger_of(py);
-            let mut covered: HashSet<PathBuf> = HashSet::new();
-            for ancestor in ancestor_inits(&index, py) {
-                match covered_by.get(&ancestor) {
-                    Some(set) => covered.extend(set.iter().cloned()),
-                    None => covered.extend(files_of(&ancestor)),
+        // Fetched before any module can be a trigger.
+        let mut base = FileSet::new(&files);
+        if let Some((python, reads)) = &interpreter {
+            let (entries, cut) = entries_of(reads, has_spec, opts.max_files);
+            for entry in &entries {
+                if let Entry::File(f) = entry {
+                    base.insert(*f);
                 }
             }
-            let mut seen = HashSet::new();
+            summary.truncated += usize::from(cut);
+            out.push(Planned {
+                trigger: *python,
+                entries,
+            });
+        }
+        // Files already prefetched (or opened) once a package's __init__
+        // ran: keyed by the package's __init__.py.
+        let mut covered_by: HashMap<Node, FileSet> = HashMap::new();
+        for ((&py, sources), ancestors) in triggers.iter().zip(&closures).zip(&ancestors) {
+            let trigger = trigger_of[py as usize];
+            let mut covered = base.clone();
+            for ancestor in ancestors {
+                match covered_by.get(ancestor) {
+                    Some(set) => covered.union(set),
+                    None => {
+                        for f in &files_of[*ancestor as usize] {
+                            covered.insert(*f);
+                        }
+                    }
+                }
+            }
+            let mut seen = covered.clone();
+            seen.insert(trigger);
             // Startup modules are only worth listing in startup modules'
             // bundles.
-            let at_startup = startup.loaded.contains(py);
+            let py_at_startup = at_startup[py as usize];
             // The trigger's own source is read too if its cache is unusable.
-            let files: Vec<PathBuf> = std::iter::once(py)
-                .chain(sources.iter())
-                .filter(|s| {
-                    !startup.frozen.contains(*s) && (at_startup || !startup.loaded.contains(*s))
-                })
-                .flat_map(|s| files_of(s))
-                .filter(|f| *f != trigger && !covered.contains(f) && seen.insert(f.clone()))
+            let reads: Vec<FileId> = std::iter::once(&py)
+                .chain(sources)
+                .map(|n| *n as usize)
+                .filter(|n| !frozen[*n] && (py_at_startup || !at_startup[*n]))
+                .flat_map(|n| &files_of[n])
+                .copied()
+                .filter(|f| seen.insert(*f))
                 .collect();
-            let emitted = files.len() >= opts.min_files;
+            let emitted = reads.len() >= opts.min_files;
             // The cap counts the specs too: it is what the client queues.
-            let (deps, cut) = spec::with_specs(&files, |dep| spec_of(planned, dep), opts.max_files);
-            if py.file_name().is_some_and(|n| n == "__init__.py") {
-                let mut set = covered;
-                set.extend(files_of(py));
-                if emitted {
-                    set.extend(deps.iter().cloned());
+            let (entries, cut) = entries_of(&reads, has_spec, opts.max_files);
+            if graph.nodes[py as usize]
+                .file_name()
+                .is_some_and(|n| n == "__init__.py")
+            {
+                for f in &files_of[py as usize] {
+                    covered.insert(*f);
                 }
-                covered_by.insert(py.clone(), set);
+                if emitted {
+                    for entry in &entries {
+                        if let Entry::File(f) = entry {
+                            covered.insert(*f);
+                        }
+                    }
+                }
+                covered_by.insert(py, covered);
             }
             if emitted {
                 summary.truncated += usize::from(cut);
-                out.push(Bundle { trigger, deps });
+                out.push(Planned { trigger, entries });
             } else {
                 summary.too_small += 1;
             }
         }
         (out, summary)
     };
-    let mut planned: HashSet<PathBuf> = HashSet::new();
+    let mut planned: HashSet<FileId> = HashSet::new();
     let mut result = pass(&planned);
+    let mut emitted: HashSet<FileId> = result.0.iter().map(|b| b.trigger).collect();
     for _ in 0..MAX_PASSES {
-        let emitted: HashSet<PathBuf> = result.0.iter().map(|b| b.trigger.clone()).collect();
         if emitted == planned {
             break;
         }
         planned = emitted;
         result = pass(&planned);
+        emitted = result.0.iter().map(|b| b.trigger).collect();
     }
-    let (mut out, summary) = result;
-    // Should it not have settled: never list a spec that won't exist.
-    let emitted: HashSet<PathBuf> = out.iter().map(|b| b.trigger.clone()).collect();
-    let unwritten: HashSet<PathBuf> = planned
-        .difference(&emitted)
-        .filter(|t| !kept.contains_key(*t))
-        .map(|t| spec::spec_path_for(t))
+    let (plan, summary) = result;
+    let path = |f: FileId| files.paths[f as usize].clone();
+    let mut out: Vec<Bundle> = plan
+        .iter()
+        .map(|b| Bundle {
+            trigger: path(b.trigger),
+            deps: b
+                .entries
+                .iter()
+                .filter_map(|entry| match *entry {
+                    Entry::File(f) => Some(path(f)),
+                    Entry::SpecOf(f) => match kept.get(&f) {
+                        Some(spec) if !(opts.force && emitted.contains(&f)) => Some(spec.clone()),
+                        // Should planning not have settled: never list a
+                        // spec that won't exist.
+                        _ => emitted
+                            .contains(&f)
+                            .then(|| spec::spec_path_for(&files.paths[f as usize])),
+                    },
+                })
+                .collect(),
+        })
         .collect();
-    if !unwritten.is_empty() {
-        for bundle in &mut out {
-            bundle.deps.retain(|d| !unwritten.contains(d));
-        }
-    }
     out.sort_by(|a, b| a.trigger.cmp(&b.trigger));
     (out, summary)
 }
@@ -581,94 +826,73 @@ fn ancestor_inits(index: &Index, py: &Path) -> Vec<PathBuf> {
 
 /// The modules (and shared libraries) importing `trigger` loads, most
 /// urgent first: the eager closure in breadth-first order, then what
-/// function-level imports within the trigger's own package add.
-fn closure(graph: &Graph, trigger: &Path, follow_cross_package: bool) -> Vec<PathBuf> {
+/// function-level imports within the trigger's own package add. `visited` is
+/// scratch space, one zero per node, and is returned that way.
+fn closure(
+    graph: &Graph,
+    trigger: Node,
+    follow_cross_package: bool,
+    visited: &mut [u8],
+) -> Vec<Node> {
+    // How thoroughly a node was (or is to be) handled.
+    const SEEN: u8 = 1;
+    const EAGER: u8 = 2;
+    const EXPAND: u8 = 4;
+
     // A package trigger owns its directory; a plain module only itself.
-    let boundary = match trigger.file_name().and_then(|n| n.to_str()) {
-        Some("__init__.py" | "__main__.py") => trigger.parent(),
-        _ => None,
-    };
-    let in_subtree = |p: &Path| match boundary {
-        Some(b) => p.starts_with(b),
-        None => p == trigger,
+    let path = &graph.nodes[trigger as usize];
+    let own = match (path.file_name().and_then(|n| n.to_str()), path.parent()) {
+        (Some("__init__.py" | "__main__.py"), Some(dir)) => graph.under(dir),
+        _ => trigger..trigger + 1,
     };
 
-    #[derive(Clone, Copy, PartialEq)]
-    struct Visit {
-        eager: bool,
-        expand: bool,
-    }
-    let mut order: Vec<PathBuf> = Vec::new();
-    let mut visited: HashMap<PathBuf, Visit> = HashMap::new();
-    let mut eager_q: VecDeque<(PathBuf, Visit)> = VecDeque::new();
-    let mut lazy_q: VecDeque<(PathBuf, Visit)> = VecDeque::new();
-    eager_q.push_back((
-        trigger.to_path_buf(),
-        Visit {
-            eager: true,
-            expand: true,
-        },
-    ));
+    let mut order: Vec<Node> = Vec::new();
+    let mut eager_q: VecDeque<(Node, u8)> = VecDeque::new();
+    let mut lazy_q: VecDeque<(Node, u8)> = VecDeque::new();
+    eager_q.push_back((trigger, SEEN | EAGER | EXPAND));
 
     while let Some((node, visit)) = eager_q.pop_front().or_else(|| lazy_q.pop_front()) {
-        match visited.get(&node) {
-            // Already handled at least as thoroughly.
-            Some(prev) if (prev.eager || !visit.eager) && (prev.expand || !visit.expand) => {
-                continue
-            }
-            Some(_) => {}
-            None => order.push(node.clone()),
-        }
-        let merged = visited.get(&node).map_or(visit, |prev| Visit {
-            eager: prev.eager || visit.eager,
-            expand: prev.expand || visit.expand,
-        });
-        visited.insert(node.clone(), merged);
-        if !visit.expand {
+        let prev = visited[node as usize];
+        // Already handled at least as thoroughly.
+        if prev & visit == visit {
             continue;
         }
-        if let Some(libs) = graph.libraries.get(&node) {
-            for lib in libs {
-                if !visited.contains_key(lib) {
-                    visited.insert(
-                        lib.clone(),
-                        Visit {
-                            eager: true,
-                            expand: true,
-                        },
-                    );
-                    order.push(lib.clone());
-                }
+        if prev == 0 {
+            order.push(node);
+        }
+        visited[node as usize] = prev | visit;
+        if visit & EXPAND == 0 {
+            continue;
+        }
+        for &lib in &graph.libraries[node as usize] {
+            if visited[lib as usize] == 0 {
+                visited[lib as usize] = SEEN | EAGER | EXPAND;
+                order.push(lib);
             }
         }
-        let Some(edges) = graph.edges.get(&node) else {
-            continue;
-        };
-        for edge in edges {
-            if edge.deferred {
-                continue;
-            }
-            let child = if edge.eager {
-                Visit {
-                    eager: visit.eager,
-                    expand: follow_cross_package || in_subtree(&edge.target),
-                }
-            } else if in_subtree(&node) && in_subtree(&edge.target) {
-                Visit {
-                    eager: false,
-                    expand: true,
-                }
+        for &(target, eager) in &graph.edges[node as usize] {
+            let child = if eager {
+                let expand = follow_cross_package || own.contains(&target);
+                SEEN | (visit & EAGER) | if expand { EXPAND } else { 0 }
+            } else if own.contains(&node) && own.contains(&target) {
+                SEEN | EXPAND
             } else {
                 continue;
             };
-            if child.eager {
-                eager_q.push_back((edge.target.clone(), child));
+            if visited[target as usize] & child == child {
+                continue;
+            }
+            if child & EAGER != 0 {
+                eager_q.push_back((target, child));
             } else {
-                lazy_q.push_back((edge.target.clone(), child));
+                lazy_q.push_back((target, child));
             }
         }
     }
-    order.retain(|p| p != trigger);
+    for node in &order {
+        visited[*node as usize] = 0;
+    }
+    order.retain(|n| *n != trigger);
     order
 }
 

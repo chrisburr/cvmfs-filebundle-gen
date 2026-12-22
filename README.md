@@ -68,6 +68,10 @@ they are already fetched. Both lists come from running the installation's
 own interpreter (`bin/python3.X -I`); without one, a warning says so and
 they stay in.
 
+The interpreter gets a spec too, listing what every startup reads: its shared
+libraries, `.pth` files and the startup modules. `--no-startup-bundle` turns
+it off.
+
 When a bundle contains another trigger, that trigger's spec is listed right
 after it. The client loads specs one at a time on a single dispatcher
 thread; prefetched, a spec load is a cache hit instead of a round trip, so a
@@ -78,6 +82,26 @@ extension (Lmod for `*.lua`) ignore them. A hand-written spec (of either name
 form) or one from `trace` is never overwritten by a scan without `--force`; generated specs carry a
 `generated_by` marker, and specs from earlier scans that no longer qualify
 are removed.
+
+## Catalogs
+
+A client downloads a directory's whole file catalog the first time it looks
+anything up in it. An environment with a single catalog makes every command
+fetch the metadata of every package. `catalogs` adds `.cvmfscatalog` markers
+so that commands only load what they use:
+
+- `bin`, `lib`, `lib/python3.X`, `site-packages`, `lib-dynload` and
+  `__pycache__`, which every command goes through, are never split off;
+- packages, and other children of `lib`, `lib/python3.X` and `share`, get a
+  catalog of their own from `--min-entries` (default 500) entries on;
+- other top-level directories (`include`, `man`, `etc`, `conda-meta`) are
+  rarely read while running software and get one from a fifth of that on.
+
+Much smaller catalogs cost more in extra requests than they save in size, as
+do catalogs nested in each other, which load one after the other. Markers
+from elsewhere are left alone; the tool's own are updated by later runs.
+Nearly empty catalogs above the environment are reported. Run it last, since
+`scan` and `compile` add files.
 
 ## Usage
 
@@ -91,11 +115,14 @@ cvmfs-filebundle-gen scan --dry-run --report bundles.json <path>
 # Only make the bytecode caches valid:
 cvmfs-filebundle-gen compile <path>
 
+# Split the environment's catalogs (after scan or compile):
+cvmfs-filebundle-gen catalogs /cvmfs/example.cern.ch/software/env
+
 # One spec from a recorded list of opened files (first-open order), e.g. to
 # prefetch a whole login on the first file only it opens:
 cvmfs-filebundle-gen trace --trigger <env>/bin/activate opened-files.txt
 
-# Remove every spec this tool wrote:
+# Remove every spec and catalog marker this tool wrote:
 cvmfs-filebundle-gen clean <path>
 ```
 
@@ -119,7 +146,6 @@ Dependency paths are absolute from the repository root, detected from
 - Fully dynamic imports (computed module names, plugin registries) and data
   files opened at import time are invisible to static analysis; `trace`
   covers them for a specific workload.
-- Interpreter startup (`encodings`, `.pth` files) is not yet bundled.
 - Optimised (`-O`/`-OO`) caches are not handled.
 
 ## Installation

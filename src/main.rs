@@ -1,4 +1,5 @@
 mod analyze;
+mod catalogs;
 mod discover;
 mod elf;
 mod pyc;
@@ -27,7 +28,10 @@ enum Command {
     Compile(CompileArgs),
     /// Write one bundle spec from a recorded list of opened files
     Trace(TraceArgs),
-    /// Remove all spec files previously written by this tool
+    /// Split environments' file catalogs, so that commands only download the
+    /// metadata of what they use. Run it last: the other subcommands add files
+    Catalogs(CatalogsArgs),
+    /// Remove all spec files and catalog markers written by this tool
     Clean {
         path: PathBuf,
         #[arg(long)]
@@ -85,9 +89,30 @@ struct ScanArgs {
     /// specs mostly add spec loads to the client's single dispatcher thread
     #[arg(long, value_enum, default_value_t = StdlibTriggers::All)]
     stdlib_triggers: StdlibTriggers,
+    /// Do not write a spec on the interpreter (bin/python3.X) for the files
+    /// every Python startup reads
+    #[arg(long)]
+    no_startup_bundle: bool,
     /// Write every bundle (trigger and dependencies) to this JSON file
     #[arg(long)]
     report: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct CatalogsArgs {
+    /// Directory holding the environments: a repository checkout or an
+    /// environment prefix
+    path: PathBuf,
+    /// Give a package (or other child of lib, lib/python3.X, share) a
+    /// catalog of its own from this many files and directories on; other
+    /// top-level directories from a fifth of it
+    #[arg(long, default_value_t = 500)]
+    min_entries: usize,
+    #[arg(long)]
+    repo_root: Option<PathBuf>,
+    /// Report what would be done without writing anything
+    #[arg(long)]
+    dry_run: bool,
 }
 
 #[derive(Args)]
@@ -125,6 +150,7 @@ fn main() -> Result<()> {
         Command::Scan(args) => scan(&args),
         Command::Compile(args) => compile_only(&args),
         Command::Trace(args) => trace(&args),
+        Command::Catalogs(args) => split_catalogs(&args),
         Command::Clean { path, dry_run } => clean(&path, dry_run),
     }
 }
@@ -240,6 +266,7 @@ fn scan(args: &ScanArgs) -> Result<()> {
         stdlib_module_triggers: args.stdlib_triggers == StdlibTriggers::All,
         min_files: args.min_files,
         max_files: args.max_files,
+        startup_bundle: !args.no_startup_bundle,
         force: args.force,
     };
     let verb = if dry_run { "to write" } else { "written" };
@@ -273,7 +300,7 @@ fn scan(args: &ScanArgs) -> Result<()> {
             }
         };
         eprintln!(
-            "  {} frozen and {} startup modules left out of bundles",
+            "  {} frozen and {} startup modules left out of modules' bundles",
             startup.frozen.len(),
             startup.loaded.len()
         );
@@ -307,7 +334,13 @@ fn scan(args: &ScanArgs) -> Result<()> {
             }
         }
         let mut stale = 0;
-        for root in layout.compile_roots() {
+        // Module specs, and the interpreter's.
+        let bin = layout.python.as_ref().and_then(|p| p.parent());
+        for root in layout
+            .compile_roots()
+            .into_iter()
+            .chain(bin.map(Path::to_path_buf))
+        {
             stale += spec::remove_stale(&root, &written, dry_run)?;
         }
         eprintln!(
@@ -418,8 +451,61 @@ fn trace(args: &TraceArgs) -> Result<()> {
     Ok(())
 }
 
+fn split_catalogs(args: &CatalogsArgs) -> Result<()> {
+    let path = canonical(&args.path)?;
+    let repo_root = match &args.repo_root {
+        Some(r) => canonical(r)?,
+        None => detect_repo_root(&path),
+    };
+    let mut prefixes = HashSet::new();
+    let mut tiny = std::collections::BTreeSet::new();
+    for layout in layouts(&path)? {
+        let Some(plan) = catalogs::plan(&layout, args.min_entries) else {
+            continue;
+        };
+        let prefix = layout.libdir.as_deref().and_then(Path::parent);
+        // One environment may hold several Python versions.
+        if !prefixes.insert(prefix.map(Path::to_path_buf)) {
+            eprintln!(
+                "skipping {}: its environment is already done",
+                layout.site_packages.display()
+            );
+            continue;
+        }
+        eprintln!("splitting {}", prefix.unwrap_or(&path).display());
+        let changes = plan.apply(args.dry_run)?;
+        let mut largest: Vec<(&PathBuf, &usize)> = plan.catalogs.iter().collect();
+        largest.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
+        for (dir, entries) in largest {
+            let rel = prefix.and_then(|p| dir.strip_prefix(p).ok()).unwrap_or(dir);
+            if !rel.as_os_str().is_empty() {
+                eprintln!("  {entries:7} {}", rel.display());
+            }
+        }
+        eprintln!(
+            "  {} entries, {} left in the environment's own catalog; markers: {} {}, {} already there, {} removed",
+            plan.before,
+            plan.after,
+            changes.added,
+            if args.dry_run { "to add" } else { "added" },
+            changes.kept,
+            changes.removed
+        );
+        tiny.extend(plan.tiny_above(&repo_root));
+    }
+    for dir in tiny {
+        eprintln!(
+            "note: the catalog at {} is nearly empty, but costs every client a request",
+            dir.display()
+        );
+    }
+    Ok(())
+}
+
 fn clean(path: &Path, dry_run: bool) -> Result<()> {
-    let specs = spec::find_ours(&canonical(path)?, None);
+    let path = canonical(path)?;
+    let markers = catalogs::clean(&path, dry_run)?;
+    let specs = spec::find_ours(&path, None);
     for spec in &specs {
         if dry_run {
             eprintln!("would remove {}", spec.display());
@@ -428,7 +514,7 @@ fn clean(path: &Path, dry_run: bool) -> Result<()> {
         }
     }
     eprintln!(
-        "{} spec files {}",
+        "{} spec files and {markers} catalog markers {}",
         specs.len(),
         if dry_run {
             "would be removed"

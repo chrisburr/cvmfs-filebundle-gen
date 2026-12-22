@@ -428,7 +428,19 @@ fn frozen_and_startup_modules_are_left_out() {
         .iter()
         .all(|d| !d.contains("/enc.") && !d.contains("/aliases.")));
     assert!(user.iter().any(|d| d.ends_with("/a.cpython-312.pyc")));
-    // A startup module's own bundle still lists what it loads.
+    // What startup reads is fetched when the interpreter itself is opened,
+    // in the order it is read.
+    let python = spec_for(&prefix.join("bin/python3.12"));
+    let names: Vec<String> = deps(&python)
+        .iter()
+        .map(|d| d.rsplit('/').next().unwrap().to_string())
+        .collect();
+    assert_eq!(names, ["enc.cpython-312.pyc", "aliases.cpython-312.pyc"]);
+    assert!(!spec_for(&pyc(&lib.join("enc.py"))).exists());
+
+    // Without that bundle, a startup module's own lists what it loads.
+    scan(tmp.path(), &["--min-files", "1", "--no-startup-bundle"]);
+    assert!(!python.exists());
     let enc = deps(&spec_for(&pyc(&lib.join("enc.py"))));
     assert!(enc.iter().any(|d| d.ends_with("/aliases.cpython-312.pyc")));
 }
@@ -671,4 +683,84 @@ fn walkdir_specs(root: &Path) -> Vec<PathBuf> {
         }
     }
     out
+}
+
+/// Every directory under `root` holding a `.cvmfscatalog`, relative to it.
+fn markers(root: &Path) -> Vec<String> {
+    let mut found: Vec<String> = snapshot(root)
+        .into_keys()
+        .filter(|p| p.file_name().is_some_and(|n| n == ".cvmfscatalog"))
+        .map(|p| {
+            let dir = p.parent().unwrap();
+            let dir = dir.strip_prefix(root).unwrap_or(dir);
+            dir.to_str().unwrap().to_string()
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+fn fill(dir: &Path, files: usize) {
+    for i in 0..files {
+        write(&dir.join(format!("f{i}")), "");
+    }
+}
+
+#[test]
+fn catalogs_split_packages_and_rarely_used_directories() {
+    let tmp = tempfile::tempdir().unwrap();
+    let env = tmp.path().join("env");
+    let lib = env.join("lib/python3.12");
+    write(&lib.join("os.py"), "");
+    fill(&env.join("bin"), 60);
+    fill(&lib.join("__pycache__"), 60);
+    fill(&lib.join("lib-dynload"), 60);
+    fill(&lib.join("site-packages/big/sub"), 60);
+    fill(&lib.join("site-packages/small"), 5);
+    fill(&env.join("lib/perl5"), 60);
+    fill(&env.join("include"), 12);
+    fill(&env.join("man"), 3);
+    fill(&env.join("share/docs"), 60);
+    fill(&env.join("share/misc"), 12);
+    fill(&env.join("share/theirs"), 2);
+    write(&env.join("share/theirs/.cvmfscatalog"), "");
+
+    let args = ["catalogs", "--min-entries", "50"];
+    let run_on = |extra: &[&str]| {
+        let mut all = args.to_vec();
+        all.extend_from_slice(extra);
+        all.push(tmp.path().to_str().unwrap());
+        run(&all);
+    };
+    let before = snapshot(tmp.path());
+    run_on(&["--dry-run"]);
+    assert_eq!(snapshot(tmp.path()), before);
+
+    run_on(&[]);
+    let expected = [
+        "env",
+        "env/include",
+        "env/lib/perl5",
+        "env/lib/python3.12/site-packages/big",
+        "env/share",
+        "env/share/docs",
+        "env/share/theirs",
+    ];
+    assert_eq!(markers(tmp.path()), expected);
+    // Its own markers do not change what a second run decides.
+    let first = snapshot(tmp.path());
+    run_on(&[]);
+    assert_eq!(snapshot(tmp.path()), first);
+
+    // What no longer qualifies is removed, markers of others never are.
+    run(&[
+        "catalogs",
+        "--min-entries",
+        "100000",
+        tmp.path().to_str().unwrap(),
+    ]);
+    assert_eq!(markers(tmp.path()), ["env/share/theirs"]);
+    run_on(&[]);
+    run(&["clean", tmp.path().to_str().unwrap()]);
+    assert_eq!(snapshot(tmp.path()), before);
 }
